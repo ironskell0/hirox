@@ -86,7 +86,10 @@ SLASH_COMMANDS: dict[str, str] = {
     "/usage": "Show token usage, daily totals and budget",
     "/attach": "Attach file/image/voice to next message (/attach <path>, /attach clear)",
     "/recall": "Search past conversations (/recall <query>)",
-    "/schedule": "List scheduled tasks (manage with `hirox schedule`)",
+    "/schedule": "Scheduled tasks: /schedule, /schedule add \"<cron>\" <gateway> <prompt>, /schedule remove <id>",
+    "/mcp": "List MCP servers and their tools",
+    "/roles": "Sender roles: /roles, /roles set <gateway> <sender> <role>, /roles remove <gateway> <sender>",
+    "/budget": "Show or set daily budget: /budget tokens <n>, /budget cost <usd>",
     "/language": "Switch UI & AI language (15 languages)",
     "/clear": "Clear terminal screen",
     "/exit": "Exit Hirox chat",
@@ -1157,6 +1160,82 @@ def run_chat_tui(gateway: str = "cli", console: Console | None = None) -> None:
                 con.print("[dim]Usage: /recall <query>[/dim]")
             else:
                 con.print(rich_escape(format_recall_results(recall_search(q, 8))))
+            continue
+        if user_input.startswith("/schedule "):
+            import shlex
+
+            from hirox.scheduler import add_task, remove_task
+
+            try:
+                parts = shlex.split(user_input[len("/schedule "):])
+                if parts[:1] == ["remove"] and len(parts) == 2:
+                    ok = remove_task(parts[1])
+                    con.print("[green]Removed.[/green]" if ok else "[red]No such task.[/red]")
+                elif parts[:1] == ["add"] and len(parts) >= 4:
+                    gw_arg = "" if parts[2] in ("log", "-") else parts[2]
+                    tk = add_task(parts[1], " ".join(parts[3:]), gateway=gw_arg)
+                    con.print(f"[green]Scheduled[/green] {tk['id']}  {tk['cron']} -> {tk['gateway'] or 'log'}")
+                else:
+                    con.print('[dim]Usage: /schedule add "0 9 * * *" telegram <prompt> | /schedule remove <id>[/dim]')
+            except ValueError as exc:
+                con.print(f"[red]{rich_escape(str(exc))}[/red]")
+            continue
+        if user_input == "/mcp":
+            from hirox.mcp_client import get_manager
+
+            if not config.get("mcp_servers"):
+                con.print("[dim]No MCP servers configured (config: mcp_servers).[/dim]")
+            for st in get_manager().status(config) if config.get("mcp_servers") else []:
+                mark = "[green]running[/green]" if st["running"] else f"[red]down[/red] {rich_escape(st['error'])}"
+                con.print(f"[bold]{rich_escape(st['name'])}[/bold] {mark}")
+                for tn in st["tools"]:
+                    con.print(f"  - {rich_escape(tn)}")
+            continue
+        if user_input == "/roles" or user_input.startswith("/roles "):
+            parts = user_input.split()[1:]
+            gws = config.setdefault("gateways", {})
+            if parts[:1] == ["set"] and len(parts) == 4 and parts[3] in PERMISSION_MODES and parts[1] in gws:
+                gws[parts[1]].setdefault("sender_roles", {})[parts[2]] = parts[3]
+                save_config(config)
+                con.print(f"[green]{parts[1]}:{parts[2]} -> {parts[3]}[/green]")
+            elif parts[:1] == ["remove"] and len(parts) == 3:
+                removed = (gws.get(parts[1]) or {}).get("sender_roles", {}).pop(parts[2], None)
+                if removed:
+                    save_config(config)
+                con.print("[green]Removed.[/green]" if removed else "[red]No such role.[/red]")
+            elif parts:
+                con.print("[dim]Usage: /roles set <gateway> <sender> <read_only|ask|full_access> | /roles remove <gateway> <sender>[/dim]")
+            else:
+                any_role = False
+                for gname, gcfg in gws.items():
+                    for snd, rl in ((gcfg or {}).get("sender_roles") or {}).items():
+                        any_role = True
+                        con.print(f"{rich_escape(gname)}:{rich_escape(snd)} -> {rl}")
+                if not any_role:
+                    con.print("[dim]No sender roles set.[/dim]")
+            continue
+        if user_input == "/budget" or user_input.startswith("/budget "):
+            parts = user_input.split()[1:]
+            bud = config.setdefault("agent", {}).setdefault("budget", {})
+            try:
+                if len(parts) == 2 and parts[0] == "tokens":
+                    bud["daily_token_limit"] = int(parts[1])
+                    save_config(config)
+                elif len(parts) == 2 and parts[0] == "cost":
+                    bud["daily_cost_limit_usd"] = float(parts[1])
+                    save_config(config)
+                elif parts:
+                    con.print("[dim]Usage: /budget tokens <n> | /budget cost <usd>  (0 = unlimited)[/dim]")
+                    continue
+            except ValueError:
+                con.print("[red]Invalid number.[/red]")
+                continue
+            today = get_daily_totals()
+            con.print(
+                f"Budget: tokens {bud.get('daily_token_limit', 0) or 'unlimited'} · "
+                f"cost ${bud.get('daily_cost_limit_usd', 0) or 'unlimited'} · "
+                f"today {today['total_tokens']:,} tokens, ${today['cost_usd']:.4f}"
+            )
             continue
         if user_input == "/schedule":
             from hirox.scheduler import load_tasks
