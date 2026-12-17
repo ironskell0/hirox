@@ -10,6 +10,7 @@ import subprocess
 import threading
 from typing import Any
 
+from hirox import __version__
 from hirox.security import log_security_event
 
 PROTOCOL_VERSION = "2025-06-18"
@@ -73,7 +74,7 @@ class MCPStdioClient:
             {
                 "protocolVersion": PROTOCOL_VERSION,
                 "capabilities": {},
-                "clientInfo": {"name": "hirox", "version": "0.1.0"},
+                "clientInfo": {"name": "hirox", "version": __version__},
             },
         )
         self.server_info = result.get("serverInfo") or {}
