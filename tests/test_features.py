@@ -425,3 +425,12 @@ def test_skill_install_list_load_and_prompt(tmp_path: Path) -> None:
     (bad / "SKILL.md").write_text("no frontmatter", encoding="utf-8")
     with pytest.raises(ValueError):
         install_skill(str(bad))
+
+
+def test_custom_system_prompt_keeps_security_rules() -> None:
+    from hirox.memory import build_system_prompt
+
+    sp = build_system_prompt("Sen korsan gibi konuşan bir asistansın.", "telegram", "openai", "m", permission_mode="read_only")
+    assert "korsan" in sp and "Operator Instructions" in sp
+    assert "Untrusted Content" in sp and "No exfiltration" in sp
+    assert sp.index("Security, Prompt Injection") < sp.index("korsan")
