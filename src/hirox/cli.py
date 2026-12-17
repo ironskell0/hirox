@@ -370,6 +370,44 @@ def mcp_list() -> None:
 
 
 @main.group()
+def skill() -> None:
+    """Install and manage skills (folders with a SKILL.md)."""
+
+
+@skill.command("install")
+@click.argument("source")
+@click.option("--force", is_flag=True, help="Replace an installed skill with the same name.")
+def skill_install(source: str, force: bool) -> None:
+    """Install from a local folder or git URL (append #subdir for a folder inside a repo)."""
+    from hirox.skills import install_skill
+
+    try:
+        info = install_skill(source, force=force)
+    except (ValueError, RuntimeError, OSError) as exc:
+        raise click.ClickException(str(exc)) from exc
+    console.print(f"[green]Installed skill[/green] {info['name']}: {info['description']}")
+
+
+@skill.command("list")
+def skill_list() -> None:
+    """List installed skills."""
+    from hirox.skills import list_skills, skill_summary
+
+    click.echo(skill_summary(list_skills()))
+
+
+@skill.command("remove")
+@click.argument("name")
+def skill_remove(name: str) -> None:
+    """Remove an installed skill."""
+    from hirox.skills import remove_skill
+
+    if not remove_skill(name):
+        raise click.ClickException(f"Skill '{name}' is not installed.")
+    console.print(f"[green]Removed skill[/green] {name}")
+
+
+@main.group()
 def roles() -> None:
     """Manage per-sender permission roles on gateways."""
 

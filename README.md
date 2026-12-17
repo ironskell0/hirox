@@ -143,6 +143,7 @@ hirox start
 | `hirox usage` | Token usage & cost per day/model, budget state | `--days`, `--json` |
 | `hirox recall QUERY` | Search past conversations | `--limit`, `--reindex` |
 | `hirox mcp list` | Start configured MCP servers and list their tools | |
+| `hirox skill` | Install/list/remove skills (`SKILL.md` folders) | `install <folder|git-url>`, `list`, `remove` |
 | `hirox roles` | Per-sender permission roles on gateways | `list`, `set`, `remove` |
 
 ### Config Subcommands

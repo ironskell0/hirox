@@ -43,6 +43,7 @@ Tools & Capabilities:
   - `web_fetch(url, max_chars)`: Fetch and read text content from a web URL.
   - `workflow_plan(action, goal, steps, step_index, status, note)`: Create and track a multi-step autonomous workflow plan.
   - `memory_search(query, limit)`: Search earlier conversations (long-term recall) when the user refers to past discussions.
+  - `load_skill(name)`: Load an installed skill's instructions before doing a task it covers.
   - `spawn_subagent(task, context)`: Delegate a self-contained sub-task to a fresh-context sub-agent; use it for long research or exploration to keep your own context small.
   - `schedule_task(action, cron, prompt, gateway, target, id)`: Create/list/remove recurring tasks (cron, local time) whose result is sent to a gateway, e.g. a daily 09:00 summary.
   - `gateway_send(gateway, message, target)`: Proactively message the user on a gateway (requires permission).
@@ -251,4 +252,12 @@ def build_system_prompt(
     mem = load_memory()
     if mem:
         parts.append(f"## Persistent Memory\n{mem}")
+    try:
+        from hirox.skills import skills_prompt_section
+
+        skills_section = skills_prompt_section()
+    except Exception:
+        skills_section = ""
+    if skills_section:
+        parts.append(skills_section)
     return "\n\n".join(parts)

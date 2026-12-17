@@ -235,6 +235,18 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
+            "name": "load_skill",
+            "description": "Load the instructions of an installed skill (see 'Installed Skills' in the system prompt).",
+            "parameters": {
+                "type": "object",
+                "properties": {"name": {"type": "string", "description": "Skill name"}},
+                "required": ["name"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "spawn_subagent",
             "description": (
                 "Delegate a self-contained sub-task to a sub-agent with a fresh context window. "
@@ -766,6 +778,10 @@ def execute_tool(
                 scope = str(ctx.get("session_id") or "__none__")
             results = search(str(args.get("query", "")), int(args.get("limit", 5)), session_id=scope)
             return wrap_untrusted_content("memory_search", format_results(results))
+        if name == "load_skill":
+            from hirox.skills import load_skill
+
+            return load_skill(str(args.get("name", "")).strip())
         if name == "spawn_subagent":
             from hirox.agent_loop import run_subagent
 

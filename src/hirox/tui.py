@@ -88,6 +88,7 @@ SLASH_COMMANDS: dict[str, str] = {
     "/recall": "Search past conversations (/recall <query>)",
     "/schedule": "Scheduled tasks: /schedule, /schedule add \"<cron>\" <gateway> <prompt>, /schedule remove <id>",
     "/mcp": "List MCP servers and their tools",
+    "/skill": "Skills: /skill, /skill install <folder|git-url>, /skill remove <name>",
     "/roles": "Sender roles: /roles, /roles set <gateway> <sender> <role>, /roles remove <gateway> <sender>",
     "/budget": "Show or set daily budget: /budget tokens <n>, /budget cost <usd>",
     "/language": "Switch UI & AI language (15 languages)",
@@ -1179,6 +1180,23 @@ def run_chat_tui(gateway: str = "cli", console: Console | None = None) -> None:
                     con.print('[dim]Usage: /schedule add "0 9 * * *" telegram <prompt> | /schedule remove <id>[/dim]')
             except ValueError as exc:
                 con.print(f"[red]{rich_escape(str(exc))}[/red]")
+            continue
+        if user_input == "/skill" or user_input.startswith("/skill "):
+            from hirox.skills import install_skill, list_skills, remove_skill, skill_summary
+
+            parts = user_input.split(maxsplit=2)[1:]
+            if len(parts) == 2 and parts[0] == "install":
+                try:
+                    info = install_skill(parts[1])
+                    con.print(f"[green]Installed skill[/green] {rich_escape(info['name'])}: {rich_escape(info['description'])}")
+                except (ValueError, RuntimeError, OSError) as exc:
+                    con.print(f"[red]{rich_escape(str(exc))}[/red]")
+            elif len(parts) == 2 and parts[0] == "remove":
+                con.print("[green]Removed.[/green]" if remove_skill(parts[1]) else "[red]Not installed.[/red]")
+            elif parts:
+                con.print("[dim]Usage: /skill | /skill install <folder|git-url> | /skill remove <name>[/dim]")
+            else:
+                con.print(rich_escape(skill_summary(list_skills())))
             continue
         if user_input == "/mcp":
             from hirox.mcp_client import get_manager

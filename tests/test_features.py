@@ -393,3 +393,35 @@ def test_roles_cli(tmp_path: Path) -> None:
     assert "123: ask" in runner.invoke(main, ["roles", "list"]).output
     assert runner.invoke(main, ["roles", "remove", "telegram", "123"]).exit_code == 0
     assert runner.invoke(main, ["roles", "set", "nope", "1", "ask"]).exit_code != 0
+
+
+# ---------------------------------------------------------------- skills
+
+
+def test_skill_install_list_load_and_prompt(tmp_path: Path) -> None:
+    from hirox.memory import build_system_prompt
+    from hirox.skills import install_skill, list_skills, remove_skill
+    from hirox.tools import execute_tool
+
+    src = tmp_path / "src-skill"
+    src.mkdir()
+    (src / "SKILL.md").write_text(
+        "---\nname: pdf-report\ndescription: Build PDF reports\n---\nAlways add a cover page.\n", encoding="utf-8"
+    )
+    (src / "template.txt").write_text("tpl", encoding="utf-8")
+    info = install_skill(str(src))
+    assert info["name"] == "pdf-report"
+    assert [s["name"] for s in list_skills()] == ["pdf-report"]
+    with pytest.raises(ValueError):
+        install_skill(str(src))
+    assert "pdf-report: Build PDF reports" in build_system_prompt(None, "cli", "openai", "m")
+    out = execute_tool("load_skill", {"name": "pdf-report"}, "read_only")
+    assert "Always add a cover page." in out and "template.txt" in out
+    assert "Error" in execute_tool("load_skill", {"name": "../etc"}, "read_only")
+    assert remove_skill("pdf-report") and list_skills() == []
+
+    bad = tmp_path / "bad"
+    bad.mkdir()
+    (bad / "SKILL.md").write_text("no frontmatter", encoding="utf-8")
+    with pytest.raises(ValueError):
+        install_skill(str(bad))
