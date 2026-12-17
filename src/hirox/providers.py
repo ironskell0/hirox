@@ -8,7 +8,7 @@ import os
 import re
 import urllib.error
 import urllib.request
-from typing import Any
+from typing import Any, Callable
 
 PROVIDER_CATALOG: dict[str, dict[str, Any]] = {
     "openai": {
@@ -713,14 +713,92 @@ def _call_codex_responses(
     return msg
 
 
+def _read_sse_chat_stream(resp: Any, on_delta: Callable[[str], None]) -> dict[str, Any] | None:
+    """Parse an OpenAI-compatible SSE chat stream; returns None if the body was not SSE."""
+    content_parts: list[str] = []
+    tool_acc: dict[int, dict[str, Any]] = {}
+    usage: dict[str, Any] | None = None
+    saw_sse = False
+    raw_lines: list[str] = []
+    for raw_line in resp:
+        line = raw_line.decode("utf-8", errors="replace").strip() if isinstance(raw_line, bytes) else str(raw_line).strip()
+        if not line.startswith("data:"):
+            if not saw_sse:
+                raw_lines.append(line)
+            continue
+        saw_sse = True
+        data = line[5:].strip()
+        if data == "[DONE]":
+            break
+        try:
+            chunk = json.loads(data)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(chunk.get("usage"), dict):
+            usage = chunk["usage"]
+        for choice in chunk.get("choices") or []:
+            delta = choice.get("delta") or {}
+            piece = delta.get("content")
+            if isinstance(piece, str) and piece:
+                content_parts.append(piece)
+                try:
+                    on_delta(piece)
+                except Exception:
+                    pass
+            for tc in delta.get("tool_calls") or []:
+                idx = int(tc.get("index", 0) or 0)
+                slot = tool_acc.setdefault(
+                    idx, {"id": "", "type": "function", "function": {"name": "", "arguments": ""}}
+                )
+                if tc.get("id"):
+                    slot["id"] = str(tc["id"])
+                fn = tc.get("function") or {}
+                if fn.get("name"):
+                    slot["function"]["name"] += str(fn["name"])
+                if fn.get("arguments"):
+                    slot["function"]["arguments"] += str(fn["arguments"])
+    if not saw_sse:
+        try:
+            body = json.loads("\n".join(raw_lines))
+        except json.JSONDecodeError:
+            return None
+        choices = body.get("choices") or []
+        if not choices:
+            return None
+        msg = dict(choices[0].get("message") or {})
+        if isinstance(body.get("usage"), dict):
+            msg["_usage"] = body["usage"]
+        return msg
+    msg = {"role": "assistant", "content": "".join(content_parts)}
+    if tool_acc:
+        msg["tool_calls"] = [tool_acc[i] for i in sorted(tool_acc)]
+    if usage:
+        msg["_usage"] = usage
+    return msg
+
+
+def _postprocess_message(msg: dict[str, Any]) -> dict[str, Any]:
+    if not msg.get("tool_calls") and isinstance(msg.get("content"), str):
+        cleaned, text_calls = _extract_text_tool_calls(msg["content"])
+        if text_calls:
+            msg["content"] = cleaned
+            msg["tool_calls"] = text_calls
+    return msg
+
+
 def chat_completion_with_tools(
     provider_cfg: dict[str, Any],
     model: str,
     messages: list[dict[str, Any]],
     tools: list[dict[str, Any]] | None = None,
     timeout: int = 60,
+    on_delta: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
-    """Send an OpenAI-compatible chat completion request with optional tools."""
+    """Send an OpenAI-compatible chat completion request with optional tools.
+
+    When on_delta is given, the request is streamed (SSE) and each text delta is passed to it;
+    if the provider rejects streaming, the call transparently falls back to a normal request.
+    """
     base_url = str(provider_cfg.get("base_url", "")).rstrip("/")
     if not base_url:
         raise ValueError("Provider base_url is empty.")
@@ -754,6 +832,23 @@ def chat_completion_with_tools(
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
 
+    if on_delta is not None:
+        stream_req = urllib.request.Request(
+            url,
+            data=json.dumps(dict(body_dict, stream=True)).encode("utf-8"),
+            headers=dict(headers, Accept="text/event-stream"),
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(stream_req, timeout=timeout) as resp:
+                streamed = _read_sse_chat_stream(resp, on_delta)
+            if streamed is not None:
+                return _postprocess_message(streamed)
+        except urllib.error.HTTPError:
+            pass  # provider does not support streaming here; fall back below
+        except urllib.error.URLError as exc:
+            raise RuntimeError(f"Connection error to {url}: {exc.reason}") from exc
+
     req = urllib.request.Request(url, data=payload, headers=headers, method="POST")
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
@@ -786,12 +881,7 @@ def chat_completion_with_tools(
     choices = body.get("choices") or []
     if not choices:
         raise RuntimeError(f"Unexpected response from {url}: {body}")
-    msg = dict(choices[0].get("message") or {})
-    if not msg.get("tool_calls") and isinstance(msg.get("content"), str):
-        cleaned, text_calls = _extract_text_tool_calls(msg["content"])
-        if text_calls:
-            msg["content"] = cleaned
-            msg["tool_calls"] = text_calls
+    msg = _postprocess_message(dict(choices[0].get("message") or {}))
     if isinstance(body.get("usage"), dict):
         msg["_usage"] = body["usage"]
     return msg

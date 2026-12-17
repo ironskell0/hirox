@@ -44,11 +44,23 @@ def save_session(session: dict[str, Any]) -> Path:
     with path.open("w", encoding="utf-8") as f:
         json.dump(session, f, indent=2, ensure_ascii=False)
         f.write("\n")
+    try:
+        path.chmod(0o600)
+    except OSError:
+        pass
+    try:
+        from hirox.recall import index_session
+
+        index_session(session)
+    except Exception:
+        pass  # recall index is best-effort; never block saving a session
     return path
 
 
 def load_session(session_id: str) -> dict[str, Any]:
     """Load a session by ID."""
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+", session_id or "") or ".." in session_id:
+        raise ValueError(f"invalid session id: {session_id!r}")
     path = get_sessions_dir() / f"{session_id}.json"
     with path.open("r", encoding="utf-8") as f:
         return json.load(f)

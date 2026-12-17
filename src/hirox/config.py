@@ -17,12 +17,26 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "model": "gpt-4o-mini",
         "permission_mode": "ask",
         "system_prompt": "You are Hirox, a helpful multi-gateway AI agent.",
+        "stream": True,
+        "transcription_model": "",
+        "subagent_model": "",
+        "subagent_max_iterations": 10,
+        "budget": {
+            "daily_token_limit": 0,
+            "daily_cost_limit_usd": 0,
+            "warn_ratio": 0.8,
+        },
     },
     "runtime": {
         "host": "127.0.0.1",
         "port": 8765,
         "log_level": "INFO",
+        "scheduler_enabled": True,
+        "gateway_history": True,
+        "gateway_history_messages": 20,
     },
+    "pricing": {},
+    "mcp_servers": {},
     "providers": default_providers(),
     "gateways": {
         "cli": {

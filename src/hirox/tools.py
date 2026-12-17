@@ -13,7 +13,6 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from pathlib import Path
 from typing import Any, Callable
 
 from hirox.security import (
@@ -218,7 +217,119 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "memory_search",
+            "description": "Search past conversations (long-term recall index) for relevant earlier discussions.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "Keywords to search for"},
+                    "limit": {"type": "integer", "description": "Max results (default 5, max 20)"},
+                },
+                "required": ["query"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "spawn_subagent",
+            "description": (
+                "Delegate a self-contained sub-task to a sub-agent with a fresh context window. "
+                "Use for long research/exploration steps; returns the sub-agent's concise result."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "task": {"type": "string", "description": "Clear, self-contained task description"},
+                    "context": {"type": "string", "description": "Optional relevant context to pass along"},
+                },
+                "required": ["task"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "schedule_task",
+            "description": (
+                "Manage scheduled (cron) agent tasks that run a prompt and send the result to a gateway. "
+                "Cron format: 'min hour day month weekday' in local time, e.g. '0 9 * * *' = every day 09:00."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["add", "list", "remove"], "description": "Action"},
+                    "cron": {"type": "string", "description": "Cron expression (for add)"},
+                    "prompt": {"type": "string", "description": "Prompt to run on schedule (for add)"},
+                    "gateway": {"type": "string", "description": "Gateway to deliver the result (e.g. telegram)"},
+                    "target": {"type": "string", "description": "Optional chat/user id (defaults to paired user)"},
+                    "id": {"type": "string", "description": "Task id (for remove)"},
+                },
+                "required": ["action"],
+            },
+        },
+    },
 ]
+
+
+# Tools that change local state or act externally: blocked in read_only, confirmed in ask mode.
+SIDE_EFFECT_TOOLS = ("write_file", "edit_file", "rollback_file", "run_command")
+OUTBOUND_TOOLS = ("discord_send", "gateway_send", "schedule_task")
+
+
+def get_tool_schemas(config: dict[str, Any] | None = None, include_mcp: bool = True) -> list[dict[str, Any]]:
+    """Return built-in tool schemas plus tools from enabled MCP servers."""
+    schemas = list(TOOL_SCHEMAS)
+    if include_mcp and config and config.get("mcp_servers"):
+        try:
+            from hirox.mcp_client import get_manager
+
+            schemas.extend(get_manager().tool_schemas(config))
+        except Exception as exc:  # noqa: BLE001
+            log_security_event("mcp_schema_failed", str(exc), severity="warn")
+    return schemas
+
+
+def send_via_gateway(gw_name: str, target: str, text: str, config: dict[str, Any] | None = None) -> str:
+    """Send text to a target on a configured gateway (target defaults to the first paired sender)."""
+    from hirox.config import load_config
+    from hirox.gateway import DiscordGateway, MatrixGateway, SlackGateway, TelegramGateway, WhatsAppGateway
+    from hirox.security import _load_paired_senders
+
+    gw_name = gw_name.strip().lower()
+    if not gw_name or not text.strip():
+        return "Error: gateway and message are required."
+    cfg = config if config is not None else load_config()
+    gw_cfg = (cfg.get("gateways") or {}).get(gw_name) or {}
+    target = target.strip()
+    if not target:
+        for k in _load_paired_senders():
+            if k.startswith(f"{gw_name}:"):
+                target = k.split(":", 1)[1]
+                break
+    if not target:
+        return f"Error: no target provided and no paired sender found for '{gw_name}'."
+    if gw_name == "telegram":
+        TelegramGateway("telegram", gw_cfg).send_message(target, text)
+    elif gw_name == "discord":
+        DiscordGateway("discord", gw_cfg).send_dm(target, text)
+    elif gw_name == "slack":
+        SlackGateway("slack", gw_cfg).send_message(target, text)
+    elif gw_name == "whatsapp":
+        WhatsAppGateway("whatsapp", gw_cfg).send_message(target, text)
+    elif gw_name == "matrix":
+        MatrixGateway("matrix", gw_cfg).send_message(target, text)
+    else:
+        from hirox.gateways_extra import EXTRA_GATEWAY_CLASSES
+
+        cls = EXTRA_GATEWAY_CLASSES.get(gw_name)
+        if cls is None or not hasattr(cls, "send_message"):
+            return f"Error: unsupported gateway '{gw_name}'."
+        cls(gw_name, gw_cfg).send_message(target, text)  # type: ignore[attr-defined]
+    return f"Sent message via {gw_name} to {target}."
 
 
 def _tool_list_dir(path: str = ".") -> str:
@@ -575,8 +686,13 @@ def execute_tool(
     permission_mode: str,
     confirm_fn: Callable[[str], bool] | None = None,
     cancel_event: threading.Event | None = None,
+    tool_context: dict[str, Any] | None = None,
 ) -> str:
-    """Execute a Hirox tool while enforcing permission_mode."""
+    """Execute a Hirox tool while enforcing permission_mode.
+
+    tool_context may carry {"gateway", "sender", "session_id"} to scope per-user tools.
+    """
+    ctx = dict(tool_context or {})
     if permission_mode not in PERMISSION_MODES:
         log_security_event(
             "invalid_permission_mode",
@@ -594,16 +710,32 @@ def execute_tool(
         args = dict(arguments or {})
 
     try:
-        if name in ("discord_send", "gateway_send"):
-            if permission_mode == "read_only":
+        is_mcp = name.startswith("mcp__")
+        if name in OUTBOUND_TOOLS or is_mcp:
+            mcp_cfg: dict[str, Any] = {}
+            if is_mcp:
+                from hirox.mcp_client import get_manager
+
+                mcp_cfg = get_manager().server_config_for(name)
+            read_safe = (is_mcp and bool(mcp_cfg.get("read_only_safe"))) or (
+                name == "schedule_task" and str(args.get("action", "")).lower() == "list"
+            )
+            if permission_mode == "read_only" and not read_safe:
                 log_security_event("permission_denied", f"{name} blocked in read_only mode", severity="warn")
                 return f"Permission denied: '{name}' is blocked in read_only mode."
-            if permission_mode == "ask":
-                target_desc = args.get("gateway") or "discord"
-                preview = str(args.get("message", ""))[:200]
-                if confirm_fn is None or not confirm_fn(f"{name} via {target_desc}: {preview}"):
+            if permission_mode == "ask" and not read_safe:
+                target_desc = args.get("gateway") or ("discord" if name == "discord_send" else "")
+                preview = str(args.get("message") or args.get("prompt") or json.dumps(args, ensure_ascii=False))[:200]
+                if confirm_fn is None or not confirm_fn(f"{name} {target_desc}: {preview}".strip()):
                     log_security_event("permission_denied", f"User denied {name}", severity="info")
                     return f"Permission denied by user for {name}."
+
+        if is_mcp:
+            from hirox.config import load_config
+            from hirox.mcp_client import get_manager
+
+            out = get_manager().call(load_config(), name, args)
+            return wrap_untrusted_content(f"mcp:{name}", out)
 
         if name == "list_dir":
             return _tool_list_dir(str(args.get("path", ".")))
@@ -625,76 +757,75 @@ def execute_tool(
             )
         if name == "workflow_plan":
             return _tool_workflow_plan(args)
+        if name == "memory_search":
+            from hirox.recall import format_results, search
+
+            scope = None
+            if ctx.get("gateway") and ctx.get("gateway") != "cli":
+                # Gateway users may only recall their own conversation history.
+                scope = str(ctx.get("session_id") or "__none__")
+            results = search(str(args.get("query", "")), int(args.get("limit", 5)), session_id=scope)
+            return wrap_untrusted_content("memory_search", format_results(results))
+        if name == "spawn_subagent":
+            from hirox.agent_loop import run_subagent
+
+            return run_subagent(
+                task=str(args.get("task", "")),
+                context=str(args.get("context", "")),
+                permission_mode=permission_mode,
+                confirm_fn=confirm_fn,
+                tool_context=ctx,
+            )
+        if name == "schedule_task":
+            from hirox import scheduler
+
+            action = str(args.get("action", "list")).strip().lower()
+            if action == "list":
+                tasks = scheduler.load_tasks()
+                if not tasks:
+                    return "No scheduled tasks."
+                return "\n".join(
+                    f"{t['id']}  [{'on' if t.get('enabled', True) else 'off'}]  {t['cron']}  -> "
+                    f"{t.get('gateway') or 'log'}  {t.get('name', '')}"
+                    for t in tasks
+                )
+            if action == "add":
+                gw_choice = str(args.get("gateway") or ctx.get("gateway") or "").strip().lower()
+                if gw_choice == "cli":
+                    gw_choice = ""
+                target_choice = str(args.get("target") or "")
+                if not target_choice and gw_choice and gw_choice == ctx.get("gateway"):
+                    target_choice = str(ctx.get("sender") or "")
+                task = scheduler.add_task(
+                    cron=str(args.get("cron", "")),
+                    prompt=str(args.get("prompt", "")),
+                    gateway=gw_choice,
+                    target=target_choice,
+                )
+                return f"Scheduled task {task['id']} ({task['cron']}) -> {task['gateway'] or 'log'}."
+            if action == "remove":
+                tid = str(args.get("id", "")).strip()
+                return f"Removed task {tid}." if scheduler.remove_task(tid) else f"Error: no task with id '{tid}'."
+            return f"Error: unknown schedule_task action '{action}'."
         if name == "discord_send":
             from hirox.config import load_config
             from hirox.gateway import DiscordGateway
-            from hirox.security import _load_paired_senders
 
             msg_text = str(args.get("message", "")).strip()
             if not msg_text:
                 return "Error: message is required."
-            cfg = load_config()
-            dc_cfg = (cfg.get("gateways") or {}).get("discord") or {}
-            gw = DiscordGateway("discord", dc_cfg)
             ch_id = str(args.get("channel_id", "")).strip()
-            uid = str(args.get("user_id", "")).strip()
             if ch_id:
-                gw.send_message(ch_id, msg_text)
+                dc_cfg = (load_config().get("gateways") or {}).get("discord") or {}
+                DiscordGateway("discord", dc_cfg).send_message(ch_id, msg_text)
                 return f"Sent Discord message to channel {ch_id}."
-            if not uid:
-                paired = _load_paired_senders()
-                for k in paired:
-                    if k.startswith("discord:"):
-                        uid = k.split(":", 1)[1]
-                        break
-            if not uid:
-                return "Error: no user_id/channel_id provided and no paired Discord user found."
-            gw.send_dm(uid, msg_text)
-            return f"Sent Discord DM to user {uid}."
+            return send_via_gateway("discord", str(args.get("user_id", "")), msg_text)
         if name == "gateway_send":
-            from hirox.config import load_config
-            from hirox.gateway import (
-                DiscordGateway,
-                MatrixGateway,
-                SlackGateway,
-                TelegramGateway,
-                WhatsAppGateway,
+            return send_via_gateway(
+                str(args.get("gateway", "")),
+                str(args.get("target", "")),
+                str(args.get("message", "")),
             )
-            from hirox.security import _load_paired_senders
-
-            gw_name = str(args.get("gateway", "")).strip().lower()
-            msg_text = str(args.get("message", "")).strip()
-            target = str(args.get("target", "")).strip()
-            if not gw_name or not msg_text:
-                return "Error: gateway and message are required."
-            cfg = load_config()
-            gw_cfg = (cfg.get("gateways") or {}).get(gw_name) or {}
-            if not target:
-                paired = _load_paired_senders()
-                for k in paired:
-                    if k.startswith(f"{gw_name}:"):
-                        target = k.split(":", 1)[1]
-                        break
-            if not target:
-                return f"Error: no target provided and no paired sender found for '{gw_name}'."
-            if gw_name == "telegram":
-                TelegramGateway("telegram", gw_cfg).send_message(target, msg_text)
-            elif gw_name == "discord":
-                DiscordGateway("discord", gw_cfg).send_dm(target, msg_text)
-            elif gw_name == "slack":
-                SlackGateway("slack", gw_cfg).send_message(target, msg_text)
-            elif gw_name == "whatsapp":
-                WhatsAppGateway("whatsapp", gw_cfg).send_message(target, msg_text)
-            elif gw_name == "matrix":
-                MatrixGateway("matrix", gw_cfg).send_message(target, msg_text)
-            else:
-                from hirox.gateways_extra import EXTRA_GATEWAY_CLASSES
-
-                cls = EXTRA_GATEWAY_CLASSES.get(gw_name)
-                if cls is None or not hasattr(cls, "send_message"):
-                    return f"Error: unsupported gateway '{gw_name}'."
-                cls(gw_name, gw_cfg).send_message(target, msg_text)  # type: ignore[attr-defined]
-            return f"Sent message via {gw_name} to {target}."
 
         if name in ("write_file", "edit_file", "rollback_file", "run_command"):
             if permission_mode == "read_only":

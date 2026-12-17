@@ -66,7 +66,12 @@ from hirox.sessions import (
     load_session,
     save_session,
 )
-from hirox.tools import PERMISSION_MODES, TOOL_SCHEMAS, execute_tool
+from hirox.attachments import build_user_content, load_attachment_file
+from hirox.recall import format_results as format_recall_results
+from hirox.recall import message_text
+from hirox.recall import search as recall_search
+from hirox.tools import OUTBOUND_TOOLS, PERMISSION_MODES, SIDE_EFFECT_TOOLS, execute_tool, get_tool_schemas
+from hirox.usage import check_budget, get_daily_totals, record_usage
 
 SLASH_COMMANDS: dict[str, str] = {
     "/help": "Show available chat commands",
@@ -78,7 +83,10 @@ SLASH_COMMANDS: dict[str, str] = {
     "/config": "Open interactive Config TUI",
     "/gateways": "Show configured gateways and status",
     "/status": "Show active agent, provider, model, and runtime info",
-    "/usage": "Show token usage and context window stats",
+    "/usage": "Show token usage, daily totals and budget",
+    "/attach": "Attach file/image/voice to next message (/attach <path>, /attach clear)",
+    "/recall": "Search past conversations (/recall <query>)",
+    "/schedule": "List scheduled tasks (manage with `hirox schedule`)",
     "/language": "Switch UI & AI language (15 languages)",
     "/clear": "Clear terminal screen",
     "/exit": "Exit Hirox chat",
@@ -501,8 +509,12 @@ def _run_cancellable(
     cancel_event: threading.Event,
     typeahead_buf: list[str] | None = None,
     queued_msgs: list[str] | None = None,
+    live_buf: list[str] | None = None,
 ) -> tuple[bool, Any]:
-    """Run fn() in a background thread while allowing Esc to cancel and live type-ahead."""
+    """Run fn() in a background thread while allowing Esc to cancel and live type-ahead.
+
+    If live_buf is given, streamed model text appended to it is shown live on the status line.
+    """
     result_box: dict[str, Any] = {}
     err_box: dict[str, BaseException] = {}
 
@@ -533,6 +545,10 @@ def _run_cancellable(
                 cols = max(20, shutil.get_terminal_size((80, 24)).columns)
                 typed = "".join(ta)
                 short_status = status_text
+                if live_buf:
+                    streamed = " ".join("".join(live_buf).split())
+                    room = max(10, cols // 2)
+                    short_status = ("…" + streamed[-room:]) if len(streamed) > room else streamed
                 if len(short_status) + 24 >= cols:
                     short_status = "thinking..."
                 prefix_len = 2 + len(short_status) + 14  # "{spin} {short_status} (Esc) next> "
@@ -771,8 +787,10 @@ def run_chat_tui(gateway: str = "cli", console: Console | None = None) -> None:
         "requests": 0,
         "estimated": False,
     }
+    pending_attachments: list[dict[str, Any]] = []
 
-    def _render_message(role: str, content: str) -> None:
+    def _render_message(role: str, content: Any) -> None:
+        content = message_text(content)
         if role == "user":
             con.print(f"[bold green]❯ you[/bold green]  {content}")
         elif role == "assistant" and content:
@@ -849,7 +867,7 @@ def run_chat_tui(gateway: str = "cli", console: Console | None = None) -> None:
             )
             for msg in messages[1:]:
                 if msg.get("role") in ("user", "assistant") and msg.get("content"):
-                    _render_message(str(msg["role"]), str(msg["content"]))
+                    _render_message(str(msg["role"]), msg["content"])
         ctx_limit = estimate_context_window(model)
         ctx_used = usage_stats["last_context_tokens"] or estimate_tokens(messages)
         _render_context_bar(con, ctx_used, ctx_limit)
@@ -1091,6 +1109,15 @@ def run_chat_tui(gateway: str = "cli", console: Console | None = None) -> None:
                 f"  Total tokens   : [bold green]{usage_stats['total_tokens']:,}[/bold green]  "
                 f"[dim]({usage_stats['requests']} requests)[/dim]"
             )
+            today = get_daily_totals()
+            cost_note = f" · ${today['cost_usd']:.4f}" if today["cost_usd"] else ""
+            con.print(
+                f"  Today (all)    : [white]{today['total_tokens']:,}[/white] tokens · "
+                f"{today['requests']} requests{cost_note}"
+            )
+            b_state, b_msg = check_budget(config)
+            if b_msg:
+                con.print(f"  Budget         : [{'red' if b_state == 'block' else 'yellow'}]{rich_escape(b_msg)}[/]")
             continue
         if user_input == "/status":
             rt = config.get("runtime", {})
@@ -1104,6 +1131,46 @@ def run_chat_tui(gateway: str = "cli", console: Console | None = None) -> None:
                 f"[cyan]Host:[/cyan] {rt.get('host')}:{rt.get('port')} | "
                 f"[cyan]Gateway:[/cyan] {gateway}"
             )
+            continue
+        if user_input == "/attach" or user_input.startswith("/attach "):
+            arg = user_input[len("/attach"):].strip()
+            if arg == "clear":
+                pending_attachments.clear()
+                con.print("[dim]Attachments cleared.[/dim]")
+            elif not arg:
+                names = ", ".join(a["name"] for a in pending_attachments) or "none"
+                con.print(f"[cyan]Pending attachments:[/cyan] {rich_escape(names)}")
+            else:
+                try:
+                    att = load_attachment_file(arg)
+                    pending_attachments.append(att)
+                    con.print(
+                        f"[green]Attached[/green] {rich_escape(att['name'])} "
+                        f"[dim]({att['mime']}, {len(att['data']) // 1024} KB) - sent with your next message[/dim]"
+                    )
+                except (OSError, ValueError) as exc:
+                    con.print(f"[red]{rich_escape(str(exc))}[/red]")
+            continue
+        if user_input == "/recall" or user_input.startswith("/recall "):
+            q = user_input[len("/recall"):].strip()
+            if not q:
+                con.print("[dim]Usage: /recall <query>[/dim]")
+            else:
+                con.print(rich_escape(format_recall_results(recall_search(q, 8))))
+            continue
+        if user_input == "/schedule":
+            from hirox.scheduler import load_tasks
+
+            tasks = load_tasks()
+            if not tasks:
+                con.print("[dim]No scheduled tasks. Ask Hirox or run `hirox schedule add`.[/dim]")
+            for tk in tasks:
+                con.print(
+                    f"[cyan]{tk['id']}[/cyan] [{'green' if tk.get('enabled', True) else 'red'}]"
+                    f"{'on' if tk.get('enabled', True) else 'off'}[/] {rich_escape(tk['cron'])} -> "
+                    f"{rich_escape(tk.get('gateway') or 'log')}  {rich_escape(tk.get('name', ''))}"
+                    f"  [dim]last: {tk.get('last_run') or '-'} {tk.get('last_status', '')}[/dim]"
+                )
             continue
         if user_input.startswith("/") and user_input not in SLASH_COMMANDS and user_input != "/quit":
             _render_command_preview(con, user_input)
@@ -1128,7 +1195,16 @@ def run_chat_tui(gateway: str = "cli", console: Console | None = None) -> None:
             ),
         }
         turn_start_len = len(messages)
-        messages.append({"role": "user", "content": user_input})
+        if pending_attachments:
+            user_content: Any = build_user_content(
+                user_input, list(pending_attachments), config=config, provider_cfg=provider_cfg
+            )
+            pending_attachments.clear()
+        else:
+            user_content = user_input
+        messages.append({"role": "user", "content": user_content})
+        tool_schemas = get_tool_schemas(config)
+        stream_enabled = bool(config.get("agent", {}).get("stream", True))
 
         def _confirm_tool(desc: str) -> bool:
             ans = Prompt.ask(
@@ -1144,6 +1220,14 @@ def run_chat_tui(gateway: str = "cli", console: Console | None = None) -> None:
             was_cancelled = False
             seen_tui_calls: dict[tuple[str, str], int] = {}
             for _tui_iter in range(20):
+                b_state, b_msg = check_budget(config)
+                if b_state == "block":
+                    final_reply = f"⛔ {b_msg}"
+                    break
+                if b_state == "warn" and _tui_iter == 0:
+                    con.print(f"[yellow]{rich_escape(b_msg)}[/yellow]")
+                live_buf: list[str] = []
+
                 def _call_llm() -> dict[str, Any]:
                     if chat_completion is not _ORIG_CHAT_COMPLETION:
                         return {
@@ -1153,11 +1237,13 @@ def run_chat_tui(gateway: str = "cli", console: Console | None = None) -> None:
                                 messages=messages,
                             )
                         }
+                    extra: dict[str, Any] = {"on_delta": live_buf.append} if stream_enabled else {}
                     return chat_completion_with_tools(
                         provider_cfg=provider_cfg,
                         model=model,
                         messages=messages,
-                        tools=TOOL_SCHEMAS,
+                        tools=tool_schemas,
+                        **extra,
                     )
 
                 was_cancelled, msg_obj = _run_cancellable(
@@ -1167,6 +1253,7 @@ def run_chat_tui(gateway: str = "cli", console: Console | None = None) -> None:
                     cancel_event,
                     typeahead_buf=typeahead_buf,
                     queued_msgs=queued_msgs,
+                    live_buf=live_buf,
                 )
                 if was_cancelled:
                     break
@@ -1183,6 +1270,7 @@ def run_chat_tui(gateway: str = "cli", console: Console | None = None) -> None:
                     usage_stats["total_tokens"] += tt
                     usage_stats["last_context_tokens"] = pt + ct
                     usage_stats["requests"] += 1
+                    record_usage(provider_id, model, pt, ct, config=config)
                 else:
                     pt = estimate_tokens(messages)
                     ct = max(1, len(raw_content) // 4)
@@ -1192,6 +1280,7 @@ def run_chat_tui(gateway: str = "cli", console: Console | None = None) -> None:
                     usage_stats["last_context_tokens"] = pt + ct
                     usage_stats["requests"] += 1
                     usage_stats["estimated"] = True
+                    record_usage(provider_id, model, pt, ct, config=config)
 
                 if tool_calls:
                     messages.append(
@@ -1222,18 +1311,40 @@ def run_chat_tui(gateway: str = "cli", console: Console | None = None) -> None:
 
                         # Handle ask-mode confirmation on main thread before cbreak watcher
                         eff_confirm = _confirm_tool
-                        if permission_mode == "ask" and t_name in ("write_file", "edit_file", "rollback_file", "run_command"):
+                        needs_ask = (
+                            t_name in SIDE_EFFECT_TOOLS
+                            or t_name in OUTBOUND_TOOLS
+                            or t_name.startswith("mcp__")
+                            or t_name == "spawn_subagent"
+                        )
+                        try:
                             parsed_args = (
                                 json.loads(t_args)
                                 if isinstance(t_args, str) and t_args.strip()
                                 else (dict(t_args) if isinstance(t_args, dict) else {})
                             )
+                        except json.JSONDecodeError:
+                            parsed_args = {}
+                        if t_name == "schedule_task" and str(parsed_args.get("action", "")).lower() == "list":
+                            needs_ask = False
+                        if permission_mode == "ask" and needs_ask:
                             if t_name == "run_command":
                                 desc = f"run_command: {parsed_args.get('command', '')}"
-                            else:
+                            elif t_name == "spawn_subagent":
+                                desc = (
+                                    f"spawn_subagent (auto-approves its non-destructive tool calls): "
+                                    f"{str(parsed_args.get('task', ''))[:160]}"
+                                )
+                            elif t_name in SIDE_EFFECT_TOOLS:
                                 desc = f"{t_name}: {parsed_args.get('path', '')}"
+                            else:
+                                desc = f"{t_name}: {json.dumps(parsed_args, ensure_ascii=False)[:200]}"
                             if _confirm_tool(desc):
-                                eff_confirm = lambda _d: True
+                                if t_name == "spawn_subagent":
+                                    # Sub-agent may run its routine tools, but never destructive commands unattended.
+                                    eff_confirm = lambda d: not str(d).startswith("DESTRUCTIVE")
+                                else:
+                                    eff_confirm = lambda _d: True
                             else:
                                 t_result = f"Permission denied by user for {t_name}."
                                 messages.append(
@@ -1304,7 +1415,9 @@ def run_chat_tui(gateway: str = "cli", console: Console | None = None) -> None:
             session["provider"] = provider_id
             session["model"] = model
             session["messages"] = [
-                m for m in messages[1:] if m.get("role") in ("user", "assistant") and m.get("content")
+                (dict(m, content=message_text(m["content"])) if isinstance(m.get("content"), list) else m)
+                for m in messages[1:]
+                if m.get("role") in ("user", "assistant") and m.get("content")
             ]
             save_session(session)
             if title_changed and sys.stdout.isatty():

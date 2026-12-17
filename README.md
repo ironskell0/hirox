@@ -50,6 +50,14 @@ Most AI agent frameworks lock you into a single provider SDK or a single chat in
 - **Multi-Gateway Runtime (`hirox start`)**: Coordinates gateway lifecycles, health snapshots, and connected client tracking.
 - **Environment Diagnostics (`hirox doctor`)**: Checks Python version, config validity, provider readiness, and gateway status (supports `--json` for automation).
 - **Persistent Memory & Sessions**: Stores long-term context in `~/.hirox/` with automatic redaction of API keys, private keys, and tokens.
+- **Streaming Responses**: Token-by-token SSE streaming with a live preview in the chat TUI (automatic fallback for providers without streaming).
+- **Scheduled Tasks**: Cron-style jobs (`hirox schedule`, or just ask the agent) that run a prompt and deliver the result to Telegram, Discord, Slack and other gateways.
+- **MCP Client**: Connect any stdio [Model Context Protocol](https://modelcontextprotocol.io) server; its tools appear to the agent as `mcp__<server>__<tool>`.
+- **Long-Term Recall**: SQLite FTS5 index over past conversations, searchable by the agent (`memory_search`), `/recall` and `hirox recall`.
+- **Sub-Agents**: `spawn_subagent` delegates self-contained tasks to a fresh-context agent, keeping the main context small.
+- **Images, Documents & Voice**: Telegram/webhook/TUI attachments are passed to vision models; text/PDF files are extracted and voice notes transcribed.
+- **Usage & Budgets**: Per-day, per-model token and cost tracking (`hirox usage`) with daily token/cost limits that warn and then stop the agent.
+- **Per-Sender Roles & Sessions**: Each gateway sender gets their own persistent conversation and can be assigned `read_only`, `ask` or `full_access`.
 
 ---
 
@@ -131,6 +139,11 @@ hirox start
 | `hirox chat` | Start an interactive chat session | `-g, --gateway`, `--tui / --no-tui` |
 | `hirox config` | Open the interactive Config TUI (default) | Subcommands: `tui`, `init`, `show`, `get`, `set`, `path` |
 | `hirox doctor` | Run environment, config, and gateway diagnostics | `--json` |
+| `hirox schedule` | Manage cron-style scheduled agent tasks | `add`, `list`, `remove`, `enable`, `disable`, `run` |
+| `hirox usage` | Token usage & cost per day/model, budget state | `--days`, `--json` |
+| `hirox recall QUERY` | Search past conversations | `--limit`, `--reindex` |
+| `hirox mcp list` | Start configured MCP servers and list their tools | |
+| `hirox roles` | Per-sender permission roles on gateways | `list`, `set`, `remove` |
 
 ### Config Subcommands
 
@@ -178,12 +191,72 @@ Hirox exposes local workspace tools (`list_dir`, `read_file`, `write_file`, `run
 | `ask` | Read freely; prompts for confirmation before writing files or running commands. |
 | `full_access` | Unrestricted command and file execution (use with caution). |
 
+Outbound tools (`gateway_send`, `discord_send`, `schedule_task`) and MCP tools follow the same rules: blocked in `read_only`, confirmed in `ask`.
+
+### Scheduled Tasks
+
+```bash
+hirox schedule add "0 9 * * 1-5" "Summarize today's calendar and open GitHub issues" -g telegram
+hirox schedule list
+hirox schedule run <id>      # run now
+```
+
+Tasks fire while `hirox start` is running (cron fields in local time; `@hourly`, `@daily`, `@weekly` also work).
+They run unattended with `read_only` tools and the result is sent to the paired user of the gateway (or `--target`).
+The agent can also create them itself via `schedule_task` ("every morning at 9 send me a summary").
+
+### MCP Servers
+
+```json
+"mcp_servers": {
+  "filesystem": {
+    "command": "npx",
+    "args": ["-y", "@modelcontextprotocol/server-filesystem", "/home/me/notes"],
+    "read_only_safe": true,
+    "allowed_tools": ["read_file", "list_directory"]
+  }
+}
+```
+
+`read_only_safe: true` allows the server's tools in `read_only` mode; `allowed_tools` limits which tools are exposed. MCP output is treated as untrusted content.
+
+### Sub-Agents
+
+`spawn_subagent(task, context)` runs a fresh-context agent with the caller's permission mode (it cannot spawn further sub-agents or message users). Set `agent.subagent_model` to use a cheaper model for sub-tasks.
+
+### Attachments
+
+- **TUI**: `/attach ./diagram.png`, then type your question.
+- **Telegram**: send a photo, document or voice note (paired senders only; 10 MB per file).
+- **Webhook**: `{"message": "...", "attachments": [{"name": "a.png", "mime": "image/png", "data_base64": "..."}]}` (raise `max_body_bytes` on the webhook gateway for large files).
+- Voice notes are transcribed when `agent.transcription_model` is set (e.g. `whisper-1`); PDFs need `pdftotext`.
+
+### Usage & Budgets
+
+```json
+"agent": { "budget": { "daily_token_limit": 2000000, "daily_cost_limit_usd": 5, "warn_ratio": 0.8 } },
+"pricing": { "gpt-4o-mini": { "input_per_mtok": 0.15, "output_per_mtok": 0.6 } }
+```
+
+`0` means unlimited. Costs are only computed for models listed in `pricing` (fill in your provider's current prices).
+
+### Per-Sender Roles
+
+```bash
+hirox roles set telegram 123456789 full_access   # owner
+hirox roles set telegram 987654321 ask           # friend: ask-mode tools are denied remotely
+```
+
+A gateway-wide `full_access` is still clamped to `read_only`; only senders explicitly listed in `sender_roles` can get more.
+Each sender has an isolated, persistent conversation (`runtime.gateway_history_messages`, default 20), and `memory_search` from a gateway only sees that sender's own history.
+
 ---
 
 ## Memory & Session Persistence
 
 - **Home Directory**: Stored under `~/.hirox/` (override with `HIROX_HOME`).
 - **Sessions**: Saved in `~/.hirox/sessions/` with automatic session titles and message history.
+- **Recall Index**: `~/.hirox/recall.db` (SQLite FTS5) indexes user/assistant messages, with secrets redacted, for `memory_search`.
 - **Memory**: Persistent `MEMORY.md`-style context injected into the dynamic system prompt alongside live runtime metadata (OS, architecture, working directory, permission mode).
 - **Secret Redaction**: Before persisting `<memory_write>` entries, Hirox automatically redacts private keys (`-----BEGIN ... PRIVATE KEY-----`), SSH keys, API tokens (`sk-...`, `AIza...`, `ghp_...`, `xox...`), and `password=` / `api_key=` assignments.
 
@@ -209,21 +282,30 @@ hirox/
 ├── src/hirox/
 │   ├── __init__.py          # Package metadata & version
 │   ├── __main__.py          # `python -m hirox` entrypoint
-│   ├── cli.py               # Click CLI commands (start, chat, config, doctor)
+│   ├── agent_loop.py        # Shared tool-calling loop & sub-agents
+│   ├── attachments.py       # Image/document/voice attachment handling
+│   ├── cli.py               # Click CLI commands (start, chat, config, doctor, schedule, usage, recall, mcp, roles)
 │   ├── config.py            # Config loading, saving, dotted key access
 │   ├── config_tui.py        # Interactive configuration TUI
 │   ├── doctor.py            # Environment & gateway diagnostics
 │   ├── gateway.py           # Multi-gateway implementations & registry
 │   ├── i18n.py              # Localization helpers
+│   ├── mcp_client.py        # MCP stdio client & tool manager
 │   ├── memory.py            # Persistent memory & secret redaction
 │   ├── oauth.py             # PKCE OAuth 2.0 flow & token refresh
-│   ├── providers.py         # 44+ provider catalog & chat client
-│   ├── runtime.py           # Core HiroxRuntime coordinator
+│   ├── providers.py         # 44+ provider catalog & chat client (streaming)
+│   ├── recall.py            # Long-term conversation search (SQLite FTS5)
+│   ├── runtime.py           # Core HiroxRuntime coordinator (roles, per-sender sessions)
+│   ├── scheduler.py         # Cron parser & scheduled task runner
 │   ├── sessions.py          # Persistent chat session management
 │   ├── tools.py             # Agentic tools & permission enforcement
-│   └── tui.py               # Interactive chat TUI
+│   ├── tui.py               # Interactive chat TUI
+│   └── usage.py             # Token/cost tracking & daily budgets
 ├── tests/
-│   └── test_cli.py          # CLI, config, provider, memory & tool tests
+│   ├── test_cli.py          # CLI, config, provider, memory & tool tests
+│   ├── test_security.py     # Security & permission tests
+│   ├── test_features.py     # Streaming, scheduler, MCP, recall, sub-agent, attachment, budget & role tests
+│   └── fake_mcp_server.py   # Minimal MCP server used by tests
 ├── CONTRIBUTING.md
 ├── LICENSE
 ├── pyproject.toml
