@@ -287,7 +287,7 @@ def test_agentic_tool_loop_in_chat(tmp_path: Path, monkeypatch) -> None:
     from io import StringIO
     from rich.console import Console
     buf = StringIO()
-    test_con = Console(file=buf, force_terminal=False, width=100)
+    test_con = Console(file=buf, force_terminal=False, width=400)
     tui_mod._render_tool_call(
         test_con,
         "write_file",
@@ -348,7 +348,7 @@ def test_web_search_and_web_fetch_tools(monkeypatch) -> None:
         def __init__(self, body: str) -> None:
             self._body = body.encode("utf-8")
 
-        def read(self) -> bytes:
+        def read(self, _n: int = -1) -> bytes:
             return self._body
 
         def __enter__(self):
@@ -371,6 +371,8 @@ def test_web_search_and_web_fetch_tools(monkeypatch) -> None:
         return _FakeResp(page_html)
 
     monkeypatch.setattr(tools_mod.urllib.request, "urlopen", _fake_urlopen)
+    monkeypatch.setattr(tools_mod, "_open_url", _fake_urlopen)
+    monkeypatch.setattr(tools_mod, "_is_public_host", lambda _h: (True, ""))
 
     s_res = execute_tool("web_search", {"query": "hirox"}, "read_only")
     assert "Hirox Docs" in s_res

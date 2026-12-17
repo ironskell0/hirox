@@ -30,7 +30,7 @@ def test_prompt_injection_wrapping_and_system_prompt(monkeypatch) -> None:
     import hirox.tools as tools_mod
 
     class _FakeResp:
-        def read(self) -> bytes:
+        def read(self, _n: int = -1) -> bytes:
             return b"<html><body>Hello world</body></html>"
 
         def __enter__(self):
@@ -39,7 +39,8 @@ def test_prompt_injection_wrapping_and_system_prompt(monkeypatch) -> None:
         def __exit__(self, *_a):
             return False
 
-    monkeypatch.setattr(tools_mod.urllib.request, "urlopen", lambda *_a, **_kw: _FakeResp())
+    monkeypatch.setattr(tools_mod, "_open_url", lambda *_a, **_kw: _FakeResp())
+    monkeypatch.setattr(tools_mod, "_is_public_host", lambda _h: (True, ""))
     out = execute_tool("web_fetch", {"url": "https://example.com"}, permission_mode="read_only")
     assert '<untrusted_content source="web_fetch:https://example.com">' in out
     assert "Hello world" in out
@@ -268,3 +269,29 @@ def test_gateway_challenge_response_pairing(tmp_path, monkeypatch):
     r2 = gw.dispatch_message("user42", "hi again")
     assert r2 == "echo:hi again"
     assert called == [("discord", "user42", "hi again")]
+
+
+def test_gateway_send_blocked_in_read_only() -> None:
+    from hirox.tools import execute_tool
+
+    for name in ("gateway_send", "discord_send"):
+        out = execute_tool(name, {"gateway": "telegram", "message": "x", "target": "1"}, "read_only")
+        assert "Permission denied" in out
+
+
+def test_gateway_send_requires_confirmation_in_ask_mode() -> None:
+    from hirox.tools import execute_tool
+
+    out = execute_tool(
+        "gateway_send", {"gateway": "telegram", "message": "x", "target": "1"}, "ask",
+        confirm_fn=lambda _d: False,
+    )
+    assert "Permission denied by user" in out
+
+
+def test_web_fetch_blocks_private_addresses() -> None:
+    from hirox.tools import execute_tool
+
+    for url in ("http://127.0.0.1:8080/", "http://169.254.169.254/latest/meta-data/", "http://localhost/"):
+        out = execute_tool("web_fetch", {"url": url}, "read_only")
+        assert "Security blocked" in out

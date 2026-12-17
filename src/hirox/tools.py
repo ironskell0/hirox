@@ -442,10 +442,55 @@ def _tool_web_search(query: str, max_results: int = 5) -> str:
     return wrap_untrusted_content("web_search:duckduckgo", "\n\n".join(results))
 
 
+def _is_public_host(host: str) -> tuple[bool, str]:
+    """Reject hosts that resolve to loopback/private/link-local/reserved addresses."""
+    import ipaddress
+    import socket
+
+    if not host:
+        return False, "missing host"
+    try:
+        infos = socket.getaddrinfo(host, None)
+    except OSError as exc:
+        return False, f"cannot resolve host: {exc}"
+    for info in infos:
+        ip = ipaddress.ip_address(info[4][0].split("%")[0])
+        if (
+            ip.is_private or ip.is_loopback or ip.is_link_local
+            or ip.is_reserved or ip.is_multicast or ip.is_unspecified
+        ):
+            return False, f"address {ip} is not public"
+    return True, ""
+
+
+class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
+        parsed = urllib.parse.urlparse(newurl)
+        if parsed.scheme not in ("http", "https"):
+            raise urllib.error.URLError("redirect to non-http scheme blocked")
+        ok, why = _is_public_host(parsed.hostname or "")
+        if not ok:
+            raise urllib.error.URLError(f"redirect blocked (SSRF guard): {why}")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+_MAX_FETCH_BYTES = 2_000_000
+_SAFE_OPENER = urllib.request.build_opener(_SafeRedirectHandler())
+
+
+def _open_url(req: urllib.request.Request, timeout: float = 15):
+    """Open a URL with redirect SSRF checks (separate function so tests can stub it)."""
+    return _SAFE_OPENER.open(req, timeout=timeout)
+
+
 def _tool_web_fetch(url: str, max_chars: int = 4000) -> str:
     target = url.strip()
     if not target.startswith(("http://", "https://")):
         return "Error: URL must start with http:// or https://"
+    ok_host, why = _is_public_host(urllib.parse.urlparse(target).hostname or "")
+    if not ok_host:
+        log_security_event("ssrf_blocked", f"{target}: {why}", severity="warn")
+        return f"Security blocked: web_fetch refused ({why})."
     req = urllib.request.Request(
         target,
         headers={"User-Agent": "Mozilla/5.0 (compatible; Hirox/0.1)"},
@@ -454,8 +499,8 @@ def _tool_web_fetch(url: str, max_chars: int = 4000) -> str:
     last_exc: Exception | None = None
     for attempt in range(2):
         try:
-            with urllib.request.urlopen(req, timeout=15) as resp:
-                raw = resp.read().decode("utf-8", errors="replace")
+            with _open_url(req, timeout=15) as resp:
+                raw = resp.read(_MAX_FETCH_BYTES).decode("utf-8", errors="replace")
             last_exc = None
             break
         except (urllib.error.URLError, TimeoutError, OSError) as exc:
@@ -549,6 +594,17 @@ def execute_tool(
         args = dict(arguments or {})
 
     try:
+        if name in ("discord_send", "gateway_send"):
+            if permission_mode == "read_only":
+                log_security_event("permission_denied", f"{name} blocked in read_only mode", severity="warn")
+                return f"Permission denied: '{name}' is blocked in read_only mode."
+            if permission_mode == "ask":
+                target_desc = args.get("gateway") or "discord"
+                preview = str(args.get("message", ""))[:200]
+                if confirm_fn is None or not confirm_fn(f"{name} via {target_desc}: {preview}"):
+                    log_security_event("permission_denied", f"User denied {name}", severity="info")
+                    return f"Permission denied by user for {name}."
+
         if name == "list_dir":
             return _tool_list_dir(str(args.get("path", ".")))
         if name == "read_file":
