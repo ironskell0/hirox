@@ -2,21 +2,33 @@
 
 from __future__ import annotations
 
+import hashlib
 import signal
 import threading
 import time
 from typing import Any
 
+from hirox.agent_loop import run_agent_loop
+from hirox.attachments import build_user_content
 from hirox.config import load_config
 from hirox.gateway import GatewayRegistry, GatewayStatus, WebhookGateway, build_registry_from_config
 from hirox.memory import build_system_prompt
-from hirox.providers import chat_completion_with_tools, estimate_context_window, estimate_tokens
+from hirox.providers import chat_completion_with_tools
+from hirox.scheduler import Scheduler
 from hirox.security import log_security_event, wrap_untrusted_content
-from hirox.tools import PERMISSION_MODES, TOOL_SCHEMAS, execute_tool
+from hirox.sessions import create_session, load_session, save_session
+from hirox.tools import OUTBOUND_TOOLS, PERMISSION_MODES, get_tool_schemas, send_via_gateway
 
 MAX_GATEWAY_TOOL_ITERATIONS = 12
 MAX_GATEWAY_TURN_SECONDS = 180.0
 MAX_CONCURRENT_GATEWAY_REQUESTS = 4
+DEFAULT_GATEWAY_HISTORY_MESSAGES = 20
+
+
+def gateway_session_id(gateway_name: str, sender: str) -> str:
+    """Stable per-(gateway, sender) session id; the sender id itself is hashed, not stored in the name."""
+    digest = hashlib.sha256(f"{gateway_name}:{sender}".encode("utf-8")).hexdigest()[:12]
+    return f"gw-{gateway_name}-{digest}"
 
 
 class HiroxRuntime:
@@ -36,6 +48,9 @@ class HiroxRuntime:
             wh.client_tracker = self._clients
         self._running = False
         self._concurrency_sem = threading.Semaphore(MAX_CONCURRENT_GATEWAY_REQUESTS)
+        self._history_locks: dict[str, threading.Lock] = {}
+        self._history_locks_guard = threading.Lock()
+        self.scheduler = Scheduler(runner=self.run_scheduled_task)
 
     def get_health_snapshot(self) -> dict[str, Any]:
         """Return live health, gateway statuses, and connected chat clients."""
@@ -66,7 +81,64 @@ class HiroxRuntime:
             ],
         }
 
-    def handle_gateway_message(self, gateway_name: str, sender: str, text: str) -> str:
+    def resolve_sender_permission(self, gateway_name: str, sender: str) -> str:
+        """Per-sender role (gateways.<name>.sender_roles) overrides the gateway default permission_mode.
+
+        Gateway-wide full_access is always clamped to read_only for non-CLI gateways; full_access is only
+        possible for a sender explicitly listed in sender_roles (e.g. the owner).
+        """
+        gw_cfg = self.config.get("gateways", {}).get(gateway_name, {}) or {}
+        roles = gw_cfg.get("sender_roles") or {}
+        role = roles.get(str(sender)) if isinstance(roles, dict) else None
+        if role is not None:
+            role = str(role)
+            if role in PERMISSION_MODES:
+                if role == "full_access" and gateway_name != "cli":
+                    log_security_event(
+                        "sender_full_access",
+                        f"Sender granted full_access via sender_roles on '{gateway_name}'",
+                        gateway=gateway_name,
+                        severity="warn",
+                    )
+                return role
+            log_security_event(
+                "invalid_sender_role",
+                f"Invalid role '{role}' for sender on '{gateway_name}', using read_only",
+                gateway=gateway_name,
+                severity="warn",
+            )
+            return "read_only"
+        gw_perm = str(gw_cfg.get("permission_mode", "read_only"))
+        if gw_perm not in PERMISSION_MODES or (gateway_name != "cli" and gw_perm == "full_access"):
+            log_security_event(
+                "gateway_permission_clamped",
+                f"Clamped gateway '{gateway_name}' permission_mode '{gw_perm}' to 'read_only'",
+                gateway=gateway_name,
+                severity="warn",
+            )
+            gw_perm = "read_only"
+        return gw_perm
+
+    def _history_lock(self, sid: str) -> threading.Lock:
+        with self._history_locks_guard:
+            return self._history_locks.setdefault(sid, threading.Lock())
+
+    def _load_history(self, sid: str, gateway_name: str, provider_id: str, model: str) -> dict[str, Any]:
+        try:
+            return load_session(sid)
+        except (OSError, ValueError):
+            sess = create_session(gateway=gateway_name, provider=provider_id, model=model)
+            sess["id"] = sid
+            sess["title"] = f"{gateway_name} conversation"
+            return sess
+
+    def handle_gateway_message(
+        self,
+        gateway_name: str,
+        sender: str,
+        text: str,
+        attachments: list[dict[str, Any]] | None = None,
+    ) -> str:
         """Route an incoming gateway message through the Hirox AI agent with resource & permission guards."""
         if not self._concurrency_sem.acquire(timeout=5.0):
             log_security_event(
@@ -85,16 +157,11 @@ class HiroxRuntime:
             if not provider_cfg:
                 return f"Error: unknown provider '{provider_id}'."
 
-            gw_cfg = self.config.get("gateways", {}).get(gateway_name, {})
-            gw_perm = str(gw_cfg.get("permission_mode", "read_only"))
-            if gw_perm not in PERMISSION_MODES or (gateway_name != "cli" and gw_perm == "full_access"):
-                log_security_event(
-                    "gateway_permission_clamped",
-                    f"Clamped gateway '{gateway_name}' permission_mode '{gw_perm}' to 'read_only'",
-                    gateway=gateway_name,
-                    severity="warn",
-                )
-                gw_perm = "read_only"
+            gw_perm = self.resolve_sender_permission(gateway_name, sender)
+            rt_cfg = self.config.get("runtime", {}) or {}
+            keep_history = bool(rt_cfg.get("gateway_history", True))
+            max_hist = max(0, int(rt_cfg.get("gateway_history_messages", DEFAULT_GATEWAY_HISTORY_MESSAGES)))
+            sid = gateway_session_id(gateway_name, sender)
 
             sys_prompt = build_system_prompt(
                 base_prompt=str(ag.get("system_prompt", "")),
@@ -105,66 +172,108 @@ class HiroxRuntime:
                 language=language,
             )
             safe_user_msg = wrap_untrusted_content(f"gateway:{gateway_name}:{sender}", text)
-            messages: list[dict[str, Any]] = [
-                {"role": "system", "content": sys_prompt},
-                {"role": "user", "content": safe_user_msg},
-            ]
+            user_content = build_user_content(safe_user_msg, attachments, config=self.config, provider_cfg=provider_cfg)
 
-            ctx_limit = int(estimate_context_window(model) * 0.9)
-            turn_deadline = time.monotonic() + MAX_GATEWAY_TURN_SECONDS
-            seen_calls: dict[tuple[str, str], int] = {}
+            with self._history_lock(sid):
+                session = self._load_history(sid, gateway_name, provider_id, model) if keep_history else None
+                history = [
+                    m
+                    for m in ((session or {}).get("messages") or [])
+                    if isinstance(m, dict) and m.get("role") in ("user", "assistant") and isinstance(m.get("content"), str)
+                ][-max_hist:] if max_hist else []
+                messages: list[dict[str, Any]] = [{"role": "system", "content": sys_prompt}]
+                messages.extend(
+                    {
+                        "role": m["role"],
+                        "content": wrap_untrusted_content(f"gateway:{gateway_name}:{sender}", m["content"])
+                        if m["role"] == "user"
+                        else m["content"],
+                    }
+                    for m in history
+                )
+                messages.append({"role": "user", "content": user_content})
 
-            for _iteration in range(MAX_GATEWAY_TOOL_ITERATIONS):
-                if time.monotonic() > turn_deadline:
-                    log_security_event("turn_timeout", "Gateway turn exceeded time limit", gateway=gateway_name, severity="warn")
-                    return "Error: request timed out before completion."
-                if estimate_tokens(messages) > ctx_limit:
-                    log_security_event("token_budget_exceeded", "Context token budget exceeded", gateway=gateway_name, severity="warn")
-                    return "Error: context token budget exceeded."
-
-                msg_obj = chat_completion_with_tools(
+                reply = run_agent_loop(
+                    llm_fn=lambda **kw: chat_completion_with_tools(**kw),
                     provider_cfg=provider_cfg,
+                    provider_id=provider_id,
                     model=model,
                     messages=messages,
-                    tools=TOOL_SCHEMAS,
+                    permission_mode=gw_perm,
+                    tools=get_tool_schemas(self.config),
+                    config=self.config,
+                    confirm_fn=None,
+                    tool_context={"gateway": gateway_name, "sender": sender, "session_id": sid},
+                    max_iterations=MAX_GATEWAY_TOOL_ITERATIONS,
+                    max_seconds=MAX_GATEWAY_TURN_SECONDS,
+                    gateway=gateway_name,
                 )
-                tool_calls = msg_obj.get("tool_calls") or []
-                if not tool_calls:
-                    return str(msg_obj.get("content") or "")
-                messages.append(
-                    {
-                        "role": "assistant",
-                        "content": str(msg_obj.get("content") or ""),
-                        "tool_calls": tool_calls,
-                    }
-                )
-                for tc in tool_calls:
-                    fn = tc.get("function") or {}
-                    t_name = str(fn.get("name", ""))
-                    t_args = fn.get("arguments", {})
-                    sig = (t_name, str(t_args))
-                    seen_calls[sig] = seen_calls.get(sig, 0) + 1
-                    if seen_calls[sig] >= 3:
-                        log_security_event(
-                            "tool_loop_detected",
-                            f"Repeated tool call '{t_name}' aborted",
-                            gateway=gateway_name,
-                            severity="warn",
-                        )
-                        return f"Error: aborted repeated tool loop on '{t_name}'."
-                    t_res = execute_tool(t_name, t_args, permission_mode=gw_perm)
-                    messages.append(
-                        {
-                            "role": "tool",
-                            "tool_call_id": str(tc.get("id", t_name)),
-                            "content": t_res,
-                        }
-                    )
 
-            log_security_event("max_tool_iterations", "Exceeded max tool iterations", gateway=gateway_name, severity="warn")
-            return "Error: exceeded maximum tool-call iterations."
+                if session is not None and not reply.startswith("Error:"):
+                    note = f" [+{len(attachments)} attachment(s)]" if attachments else ""
+                    session["messages"] = (
+                        [m for m in session.get("messages") or [] if isinstance(m, dict)]
+                        + [{"role": "user", "content": text + note}, {"role": "assistant", "content": reply}]
+                    )[-max(max_hist, 2) * 3 :]
+                    try:
+                        save_session(session)
+                    except OSError:
+                        pass
+                return reply
         finally:
             self._concurrency_sem.release()
+
+    def run_scheduled_task(self, task: dict[str, Any]) -> str:
+        """Run a scheduled prompt unattended (read_only tools) and deliver the result to its gateway."""
+        ag = self.config.get("agent", {})
+        provider_id = str(ag.get("provider", "openai"))
+        model = str(ag.get("model", "gpt-4o-mini"))
+        provider_cfg = self.config.get("providers", {}).get(provider_id)
+        if not provider_cfg:
+            raise RuntimeError(f"unknown provider '{provider_id}'")
+        gateway_name = str(task.get("gateway") or "")
+        sys_prompt = build_system_prompt(
+            base_prompt=str(ag.get("system_prompt", "")),
+            gateway=f"scheduler->{gateway_name or 'log'}",
+            provider_id=provider_id,
+            model=model,
+            permission_mode="read_only",
+            language=str(ag.get("language", "en")),
+        )
+        messages: list[dict[str, Any]] = [
+            {"role": "system", "content": sys_prompt},
+            {
+                "role": "user",
+                "content": (
+                    f"Scheduled task '{task.get('name', '')}' fired at {time.strftime('%Y-%m-%d %H:%M')}. "
+                    f"Do the following and reply with the message to deliver to the user:\n{task.get('prompt', '')}"
+                ),
+            },
+        ]
+        tools = [
+            s
+            for s in get_tool_schemas(self.config)
+            if (s.get("function") or {}).get("name") not in OUTBOUND_TOOLS + ("spawn_subagent",)
+        ]
+        reply = run_agent_loop(
+            llm_fn=lambda **kw: chat_completion_with_tools(**kw),
+            provider_cfg=provider_cfg,
+            provider_id=provider_id,
+            model=model,
+            messages=messages,
+            permission_mode="read_only",
+            tools=tools,
+            config=self.config,
+            tool_context={"gateway": "scheduler"},
+            max_iterations=MAX_GATEWAY_TOOL_ITERATIONS,
+            max_seconds=MAX_GATEWAY_TURN_SECONDS,
+            gateway="scheduler",
+        )
+        if gateway_name and reply.strip():
+            sent = send_via_gateway(gateway_name, str(task.get("target", "")), reply, config=self.config)
+            if sent.startswith("Error"):
+                raise RuntimeError(sent)
+        return reply
 
     def start(self, gateways: list[str] | None = None) -> list[GatewayStatus]:
         """Start enabled (or explicitly requested) gateways."""
@@ -174,10 +283,13 @@ class HiroxRuntime:
             wh = self.registry.gateways.get("webhook")
             if wh is not None and not wh.enabled:
                 wh.enabled = True
+        if bool((self.config.get("runtime", {}) or {}).get("scheduler_enabled", True)):
+            self.scheduler.start()
         return self.registry.start_all(only=gateways)
 
     def stop(self) -> None:
-        """Stop all running gateways."""
+        """Stop all running gateways and the scheduler."""
+        self.scheduler.stop()
         self.registry.stop_all()
         self._running = False
 

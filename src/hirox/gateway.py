@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import base64
-import hashlib
 import hmac
 import json
 import os
@@ -28,9 +27,10 @@ from hirox.security import (
     verify_pairing_response,
 )
 
-MAX_WEBHOOK_BODY_BYTES = 1_048_576  # 1 MiB
+MAX_WEBHOOK_BODY_BYTES = 1_048_576  # 1 MiB (raise per gateway with max_body_bytes for attachments)
+MAX_WEBHOOK_ATTACHMENT_BODY_BYTES = 28 * 1024 * 1024
 
-MessageHandler = Callable[[str, str, str], str]
+MessageHandler = Callable[..., str]  # (gateway, sender, text[, attachments=...]) -> reply
 
 
 @dataclass
@@ -75,7 +75,7 @@ class BaseGateway(ABC):
             return True
         return str(sender) in {str(s) for s in allowed}
 
-    def dispatch_message(self, sender: str, text: str) -> str:
+    def dispatch_message(self, sender: str, text: str, attachments: list[dict[str, Any]] | None = None) -> str:
         if not self.is_sender_allowed(sender):
             log_security_event(
                 "gateway_sender_denied",
@@ -103,6 +103,8 @@ class BaseGateway(ABC):
             )
         if self.message_handler is None:
             return f"[{self.name}] received: {text}"
+        if attachments:
+            return self.message_handler(self.name, sender, text, attachments=attachments)
         return self.message_handler(self.name, sender, text)
 
     @abstractmethod
@@ -223,7 +225,8 @@ class WebhookGateway(BaseGateway):
                 except ValueError:
                     self._send_json(400, {"error": "invalid content-length"})
                     return
-                if length < 0 or length > MAX_WEBHOOK_BODY_BYTES:
+                body_limit = min(int(gw.config.get("max_body_bytes", MAX_WEBHOOK_BODY_BYTES)), MAX_WEBHOOK_ATTACHMENT_BODY_BYTES)
+                if length < 0 or length > body_limit:
                     log_security_event(
                         "webhook_payload_too_large",
                         f"Rejected payload of {length} bytes",
@@ -269,11 +272,18 @@ class WebhookGateway(BaseGateway):
                         or ""
                     ).strip()
                     sender = str(data.get("sender") or data.get("user") or "webhook-user")
-                    if not text:
+                    try:
+                        from hirox.attachments import decode_webhook_attachments
+
+                        atts = decode_webhook_attachments(data.get("attachments"))
+                    except ValueError as exc:
+                        self._send_json(400, {"error": str(exc)})
+                        return
+                    if not text and not atts:
                         self._send_json(400, {"error": "missing message/text"})
                         return
                     gw.requests_handled += 1
-                    reply = gw.dispatch_message(sender, text)
+                    reply = gw.dispatch_message(sender, text, attachments=atts or None)
                     self._send_json(200, {"reply": reply, "gateway": gw.name})
                     return
 
@@ -320,6 +330,45 @@ class TelegramGateway(BaseGateway):
         )
         with urllib.request.urlopen(req, timeout=25) as resp:
             return json.loads(resp.read().decode("utf-8"))
+
+    def _download_file(self, token: str, file_id: str, max_bytes: int) -> tuple[bytes, str]:
+        info = self._api_call(token, "getFile", {"file_id": file_id}).get("result") or {}
+        file_path = str(info.get("file_path") or "")
+        if not file_path:
+            raise RuntimeError("Telegram getFile returned no path")
+        if int(info.get("file_size") or 0) > max_bytes:
+            raise ValueError("file too large")
+        url = f"https://api.telegram.org/file/bot{token}/{urllib.parse.quote(file_path)}"
+        with urllib.request.urlopen(url, timeout=60) as resp:
+            data = resp.read(max_bytes + 1)
+        if len(data) > max_bytes:
+            raise ValueError("file too large")
+        return data, file_path.rsplit("/", 1)[-1]
+
+    def _collect_attachments(self, token: str, msg: dict[str, Any]) -> tuple[list[dict[str, Any]], list[str]]:
+        """Download photo/document/voice/audio from a Telegram message (size-limited)."""
+        from hirox.attachments import MAX_ATTACHMENT_BYTES, make_attachment
+
+        atts: list[dict[str, Any]] = []
+        notes: list[str] = []
+        specs: list[tuple[str, str, str]] = []  # (file_id, name, mime)
+        photos = msg.get("photo") or []
+        if photos:
+            best = photos[-1]
+            specs.append((str(best.get("file_id", "")), "photo.jpg", "image/jpeg"))
+        for key, default_mime in (("document", ""), ("voice", "audio/ogg"), ("audio", "audio/mpeg")):
+            obj = msg.get(key)
+            if isinstance(obj, dict) and obj.get("file_id"):
+                specs.append(
+                    (str(obj["file_id"]), str(obj.get("file_name") or key), str(obj.get("mime_type") or default_mime))
+                )
+        for file_id, name, mime in specs:
+            try:
+                data, remote_name = self._download_file(token, file_id, MAX_ATTACHMENT_BYTES)
+                atts.append(make_attachment(name if "." in name else remote_name, data, mime))
+            except Exception as exc:  # noqa: BLE001
+                notes.append(f"[attachment '{name}' skipped: {str(exc)[:80]}]")
+        return atts, notes
 
     def _send_chunked(self, token: str, chat_id: Any, text: str) -> None:
         msg = text or "(empty response)"
@@ -374,11 +423,12 @@ class TelegramGateway(BaseGateway):
                 for upd in res.get("result", []):
                     offset = max(offset, int(upd.get("update_id", 0)) + 1)
                     msg = upd.get("message") or {}
-                    text = str(msg.get("text") or "").strip()
+                    text = str(msg.get("text") or msg.get("caption") or "").strip()
                     chat = msg.get("chat") or {}
                     chat_id = chat.get("id")
                     sender_user = str((msg.get("from") or {}).get("username") or "")
-                    if not text or chat_id is None:
+                    has_media = any(msg.get(k) for k in ("photo", "document", "voice", "audio"))
+                    if (not text and not has_media) or chat_id is None:
                         continue
                     if text == "/start":
                         self._send_chunked(token, chat_id, "Hirox Telegram gateway connected. Send any message to chat.")
@@ -399,7 +449,12 @@ class TelegramGateway(BaseGateway):
 
                     threading.Thread(target=_tg_typing, daemon=True).start()
                     try:
-                        reply = self.dispatch_message(sender_id, text)
+                        atts: list[dict[str, Any]] = []
+                        if has_media and is_sender_paired(self.name, sender_id):
+                            atts, notes = self._collect_attachments(token, msg)
+                            if notes:
+                                text = (text + "\n" + "\n".join(notes)).strip()
+                        reply = self.dispatch_message(sender_id, text, attachments=atts or None)
                     finally:
                         typing_stop.set()
                     self.send_streaming_reply(token, chat_id, reply)
@@ -827,7 +882,7 @@ class MatrixGateway(BaseGateway):
         base = homeserver.rstrip("/")
         while not self._stop_event.is_set():
             try:
-                qs = f"?timeout=15000" + (f"&since={urllib.parse.quote(since)}" if since else "")
+                qs = "?timeout=15000" + (f"&since={urllib.parse.quote(since)}" if since else "")
                 req = urllib.request.Request(
                     f"{base}/_matrix/client/v3/sync{qs}",
                     headers={"Authorization": f"Bearer {token}"},
