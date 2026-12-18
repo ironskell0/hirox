@@ -14,6 +14,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -415,6 +416,40 @@ class TelegramGateway(BaseGateway):
         if len(msg) > 4000:
             self._send_chunked(token, chat_id, msg[4000:])
 
+    def _send_voice(self, token: str, chat_id: Any, audio: bytes) -> None:
+        boundary = uuid.uuid4().hex
+        body = b"".join(
+            [
+                f"--{boundary}\r\nContent-Disposition: form-data; name=\"chat_id\"\r\n\r\n{chat_id}\r\n".encode(),
+                (
+                    f"--{boundary}\r\nContent-Disposition: form-data; name=\"voice\"; filename=\"reply.ogg\"\r\n"
+                    "Content-Type: audio/ogg\r\n\r\n"
+                ).encode(),
+                audio,
+                f"\r\n--{boundary}--\r\n".encode(),
+            ]
+        )
+        req = urllib.request.Request(
+            f"https://api.telegram.org/bot{token}/sendVoice",
+            data=body,
+            headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            resp.read()
+
+    def _maybe_send_voice(self, token: str, chat_id: Any, reply: str, incoming_was_voice: bool) -> None:
+        """Also send the reply as audio when TTS is configured; the text reply is already sent."""
+        from hirox.config import load_config
+        from hirox.voice import synthesize, wants_voice_reply
+
+        try:
+            config = load_config()
+            if wants_voice_reply(config, incoming_was_voice):
+                self._send_voice(token, chat_id, synthesize(config, reply))
+        except Exception as exc:  # noqa: BLE001
+            self._detail = f"voice reply failed: {str(exc)[:60]}"
+
     def _poll_loop(self, token: str) -> None:
         offset = 0
         while not self._stop_event.is_set():
@@ -449,6 +484,7 @@ class TelegramGateway(BaseGateway):
 
                     threading.Thread(target=_tg_typing, daemon=True).start()
                     try:
+                        paired = is_sender_paired(self.name, sender_id)
                         atts: list[dict[str, Any]] = []
                         if has_media and is_sender_paired(self.name, sender_id):
                             atts, notes = self._collect_attachments(token, msg)
@@ -458,6 +494,8 @@ class TelegramGateway(BaseGateway):
                     finally:
                         typing_stop.set()
                     self.send_streaming_reply(token, chat_id, reply)
+                    if paired and not reply.startswith("Error:"):
+                        self._maybe_send_voice(token, chat_id, reply, bool(msg.get("voice") or msg.get("audio")))
             except Exception as exc:
                 self._detail = f"polling error: {str(exc)[:60]}"
                 time.sleep(2.0)

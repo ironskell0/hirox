@@ -6,6 +6,7 @@ import threading
 import time
 from typing import Any, Callable
 
+from hirox.fallback import call_with_fallback
 from hirox.providers import estimate_context_window, estimate_tokens
 from hirox.security import log_security_event
 from hirox.usage import check_budget, record_usage
@@ -72,7 +73,14 @@ def run_agent_loop(
             log_security_event("daily_budget_block", budget_msg, gateway=gateway, severity="warn")
             return f"Error: {budget_msg}"
 
-        msg_obj = llm_fn(provider_cfg=provider_cfg, model=model, messages=messages, tools=tools)
+        # After a fallback, stay on the provider that answered for the rest of this turn.
+        provider_id, provider_cfg, model, msg_obj = call_with_fallback(
+            lambda cfg, m: llm_fn(provider_cfg=cfg, model=m, messages=messages, tools=tools),
+            config,
+            provider_id,
+            provider_cfg,
+            model,
+        )
         record_llm_usage(msg_obj, messages, provider_id, model, config)
         tool_calls = msg_obj.get("tool_calls") or []
         if not tool_calls:

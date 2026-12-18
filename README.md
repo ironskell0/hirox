@@ -61,6 +61,26 @@ Most AI agent frameworks lock you into a single provider SDK or a single chat in
 
 ---
 
+## Fallback, Summaries, Voice & Termux
+
+```bash
+# Try these (provider:model) in order when the active provider errors or hits its quota
+hirox config set agent.fallback_providers "groq:llama-3.3-70b-versatile,openrouter:openai/gpt-4o-mini"
+
+# Telegram voice replies (needs a provider with an OpenAI-compatible /audio/speech endpoint)
+hirox config set agent.tts_model tts-1
+hirox config set agent.tts_mode voice      # voice = answer voice with voice, always, off
+
+# Termux: start at boot (Termux:Boot app); notifications need the Termux:API app
+hirox termux install-boot
+```
+
+- Old turns are summarized instead of dropped (`agent.summarize_history`, default on; costs an extra LLM call now and then).
+- On Termux, `hirox start` takes a wake lock and scheduled tasks post a notification when they finish.
+- Fallback providers receive the same conversation, so list only providers you trust with it.
+
+---
+
 ## Architecture
 
 ```text

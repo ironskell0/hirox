@@ -38,6 +38,8 @@ from rich.table import Table
 from rich.text import Text
 
 from hirox import __version__
+from hirox.compaction import compact
+from hirox.fallback import call_with_fallback
 from hirox.config import load_config, save_config
 from hirox.config_tui import _arrow_select, _pick_or_enter_model, _pick_provider, run_config_tui
 from hirox.gateway import build_registry_from_config
@@ -1325,6 +1327,19 @@ def run_chat_tui(gateway: str = "cli", console: Console | None = None) -> None:
                     con.print(f"[yellow]{rich_escape(b_msg)}[/yellow]")
                 live_buf: list[str] = []
 
+                request = messages
+                if bool(config.get("agent", {}).get("summarize_history", True)):
+                    ratio = float(config.get("agent", {}).get("summary_trigger_ratio", 0.6) or 0.6)
+                    state = {k: session.get(k) for k in ("summary", "summarized_turns")}
+                    view = compact(messages[1:], state, needed=False, keep_turns=4, config=config,
+                                   provider_id=provider_id, provider_cfg=provider_cfg, model=model)
+                    if estimate_tokens(messages[:1] + view) > estimate_context_window(model) * ratio:
+                        view = compact(messages[1:], state, needed=True, keep_turns=4, config=config,
+                                       provider_id=provider_id, provider_cfg=provider_cfg, model=model)
+                        session.update({k: v for k, v in state.items() if v})
+                    request = messages[:1] + view
+                served = [(provider_id, model)]
+
                 def _call_llm() -> dict[str, Any]:
                     if chat_completion is not _ORIG_CHAT_COMPLETION:
                         return {
@@ -1335,13 +1350,19 @@ def run_chat_tui(gateway: str = "cli", console: Console | None = None) -> None:
                             )
                         }
                     extra: dict[str, Any] = {"on_delta": live_buf.append} if stream_enabled else {}
-                    return chat_completion_with_tools(
-                        provider_cfg=provider_cfg,
-                        model=model,
-                        messages=messages,
-                        tools=tool_schemas,
-                        **extra,
-                    )
+                    def _attempt(cfg: dict[str, Any], mdl: str) -> dict[str, Any]:
+                        live_buf.clear()  # drop partial text from a failed provider
+                        return chat_completion_with_tools(
+                            provider_cfg=cfg,
+                            model=mdl,
+                            messages=request,
+                            tools=tool_schemas,
+                            **extra,
+                        )
+
+                    pid, _cfg, mdl, msg = call_with_fallback(_attempt, config, provider_id, provider_cfg, model)
+                    served[0] = (pid, mdl)
+                    return msg
 
                 was_cancelled, msg_obj = _run_cancellable(
                     con,
@@ -1355,6 +1376,9 @@ def run_chat_tui(gateway: str = "cli", console: Console | None = None) -> None:
                 if was_cancelled:
                     break
 
+                used_provider, used_model = served[0]
+                if (used_provider, used_model) != (provider_id, model):
+                    con.print(f"[yellow]{provider_id}/{model} → {used_provider}/{used_model} (fallback)[/yellow]")
                 tool_calls = msg_obj.get("tool_calls") or []
                 raw_content = str(msg_obj.get("content") or "")
                 api_usage = msg_obj.get("_usage")
@@ -1367,9 +1391,9 @@ def run_chat_tui(gateway: str = "cli", console: Console | None = None) -> None:
                     usage_stats["total_tokens"] += tt
                     usage_stats["last_context_tokens"] = pt + ct
                     usage_stats["requests"] += 1
-                    record_usage(provider_id, model, pt, ct, config=config)
+                    record_usage(used_provider, used_model, pt, ct, config=config)
                 else:
-                    pt = estimate_tokens(messages)
+                    pt = estimate_tokens(request)
                     ct = max(1, len(raw_content) // 4)
                     usage_stats["prompt_tokens"] += pt
                     usage_stats["completion_tokens"] += ct
@@ -1377,7 +1401,7 @@ def run_chat_tui(gateway: str = "cli", console: Console | None = None) -> None:
                     usage_stats["last_context_tokens"] = pt + ct
                     usage_stats["requests"] += 1
                     usage_stats["estimated"] = True
-                    record_usage(provider_id, model, pt, ct, config=config)
+                    record_usage(used_provider, used_model, pt, ct, config=config)
 
                 if tool_calls:
                     messages.append(

@@ -172,8 +172,21 @@ def run_task(task: dict[str, Any], runner: Callable[[dict[str, Any]], str]) -> s
         out = f"Error: {exc}"
         status = "error"
     _update_task(str(task.get("id")), last_run=stamp, last_status=status, last_output=out[:1000])
+    _notify_done(task, status, out)
     log_security_event("schedule_fired", f"Task {task.get('id')} status={status}", gateway=str(task.get("gateway", "")))
     return out
+
+
+def _notify_done(task: dict[str, Any], status: str, out: str) -> None:
+    from hirox import termux
+    from hirox.config import load_config
+
+    try:
+        if (load_config().get("runtime") or {}).get("termux_notifications", True):
+            label = "done" if status == "ok" else "failed"
+            termux.notify(f"Hirox: {task.get('name') or task.get('id')} {label}", out)
+    except Exception:  # noqa: BLE001 - a notification must never break a task
+        pass
 
 
 class Scheduler:

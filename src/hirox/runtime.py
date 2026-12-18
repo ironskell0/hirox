@@ -8,8 +8,10 @@ import threading
 import time
 from typing import Any
 
+from hirox import termux
 from hirox.agent_loop import run_agent_loop
 from hirox.attachments import build_user_content
+from hirox.compaction import compact
 from hirox.config import load_config
 from hirox.gateway import GatewayRegistry, GatewayStatus, WebhookGateway, build_registry_from_config
 from hirox.memory import build_system_prompt
@@ -47,6 +49,7 @@ class HiroxRuntime:
             wh.health_provider = self.get_health_snapshot
             wh.client_tracker = self._clients
         self._running = False
+        self._wake_locked = False
         self._concurrency_sem = threading.Semaphore(MAX_CONCURRENT_GATEWAY_REQUESTS)
         self._history_locks: dict[str, threading.Lock] = {}
         self._history_locks_guard = threading.Lock()
@@ -180,7 +183,26 @@ class HiroxRuntime:
                     m
                     for m in ((session or {}).get("messages") or [])
                     if isinstance(m, dict) and m.get("role") in ("user", "assistant") and isinstance(m.get("content"), str)
-                ][-max_hist:] if max_hist else []
+                ]
+                if not max_hist:
+                    history = []
+                elif session is not None and bool(ag.get("summarize_history", True)):
+                    turns = sum(m["role"] == "user" for m in history)
+                    pending = turns - int(session.get("summarized_turns") or 0)
+                    history = compact(
+                        history,
+                        session,
+                        needed=pending * 2 > max_hist,
+                        keep_turns=max_hist // 4,
+                        config=self.config,
+                        provider_id=provider_id,
+                        provider_cfg=provider_cfg,
+                        model=model,
+                    )
+                    if not session.get("summary"):
+                        history = history[-max_hist:]
+                else:
+                    history = history[-max_hist:]
                 messages: list[dict[str, Any]] = [{"role": "system", "content": sys_prompt}]
                 messages.extend(
                     {
@@ -211,10 +233,15 @@ class HiroxRuntime:
 
                 if session is not None and not reply.startswith("Error:"):
                     note = f" [+{len(attachments)} attachment(s)]" if attachments else ""
-                    session["messages"] = (
-                        [m for m in session.get("messages") or [] if isinstance(m, dict)]
-                        + [{"role": "user", "content": text + note}, {"role": "assistant", "content": reply}]
-                    )[-max(max_hist, 2) * 3 :]
+                    full = [m for m in session.get("messages") or [] if isinstance(m, dict)] + [
+                        {"role": "user", "content": text + note},
+                        {"role": "assistant", "content": reply},
+                    ]
+                    cut = max(0, len(full) - max(max_hist, 2) * 3)
+                    if session.get("summarized_turns"):
+                        dropped = sum(m.get("role") == "user" for m in full[:cut])
+                        session["summarized_turns"] = max(0, int(session["summarized_turns"]) - dropped)
+                    session["messages"] = full[cut:]
                     try:
                         save_session(session)
                     except OSError:
@@ -279,6 +306,8 @@ class HiroxRuntime:
         """Start enabled (or explicitly requested) gateways."""
         self._running = True
         self._started_at = time.monotonic()
+        if bool((self.config.get("runtime", {}) or {}).get("termux_wake_lock", True)):
+            self._wake_locked = termux.wake_lock()
         if gateways is None:
             wh = self.registry.gateways.get("webhook")
             if wh is not None and not wh.enabled:
@@ -291,6 +320,9 @@ class HiroxRuntime:
         """Stop all running gateways and the scheduler."""
         self.scheduler.stop()
         self.registry.stop_all()
+        if self._wake_locked:
+            termux.wake_unlock()
+            self._wake_locked = False
         self._running = False
 
     def run_forever(self, gateways: list[str] | None = None, poll_interval: float = 0.5) -> None:

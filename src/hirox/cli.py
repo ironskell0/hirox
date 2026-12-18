@@ -121,6 +121,34 @@ def doctor(as_json: bool) -> None:
         sys.exit(1)
 
 
+@main.group("termux")
+def termux_group() -> None:
+    """Android/Termux integration (start at boot)."""
+
+
+@termux_group.command("install-boot")
+def termux_install_boot() -> None:
+    """Start `hirox start` automatically after a phone reboot (needs the Termux:Boot app)."""
+    from hirox.termux import install_boot_script, is_termux
+
+    if not is_termux():
+        raise click.ClickException("This command only works inside Termux.")
+    console.print(f"[green]Boot script written:[/green] {install_boot_script()}")
+    console.print(
+        "Install the Termux:Boot app and open it once. For notifications install the Termux:API app "
+        "and run `pkg install termux-api`. API keys must be saved via `hirox config` (not only exported)."
+    )
+
+
+@termux_group.command("remove-boot")
+def termux_remove_boot() -> None:
+    """Delete the boot script."""
+    from hirox.termux import boot_script_path
+
+    boot_script_path().unlink(missing_ok=True)
+    console.print("[green]Boot script removed.[/green]")
+
+
 @main.command()
 @click.argument("challenge")
 def pair(challenge: str) -> None:
