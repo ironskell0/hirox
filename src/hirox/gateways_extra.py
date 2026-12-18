@@ -8,9 +8,11 @@ import shutil
 import socket
 import ssl
 import subprocess
+import tempfile
 import threading
 import urllib.parse
 import urllib.request
+from pathlib import Path
 from typing import Any
 
 from hirox.gateway import BaseGateway, MessageHandler, _SimpleTLSWebSocket
@@ -190,6 +192,81 @@ class SignalGateway(BaseGateway):
         cmd.extend(["send", "-m", text[:4000], recipient])
         subprocess.run(cmd, capture_output=True, text=True, timeout=20, check=False)
 
+    def _base_cmd(self) -> list[str]:
+        account = str(self.config.get("account", "")).strip()
+        return ["signal-cli", "-u", account] if account else ["signal-cli"]
+
+    def send_voice_message(self, recipient: str, audio: bytes) -> None:
+        """Send Ogg Opus audio as a Signal attachment via signal-cli."""
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "voice-message.ogg"
+            path.write_bytes(audio)
+            res = subprocess.run(
+                self._base_cmd() + ["send", "-a", str(path), recipient],
+                capture_output=True,
+                text=True,
+                timeout=60,
+                check=False,
+            )
+        if res.returncode != 0:
+            raise RuntimeError(f"signal-cli send failed: {res.stderr.strip()[:80]}")
+
+    def _attachments_dir(self) -> Path:
+        custom = str(self.config.get("attachments_dir", "")).strip()
+        if custom:
+            return Path(custom).expanduser()
+        return Path.home() / ".local" / "share" / "signal-cli" / "attachments"
+
+    def _collect_attachments(self, data_message: dict[str, Any]) -> tuple[list[dict[str, Any]], list[str], bool]:
+        """Load attachments signal-cli already saved to disk. Returns (attachments, notes, had_voice)."""
+        from hirox.attachments import MAX_ATTACHMENT_BYTES, make_attachment
+
+        atts: list[dict[str, Any]] = []
+        notes: list[str] = []
+        had_voice = False
+        root = self._attachments_dir().resolve()
+        for item in (data_message.get("attachments") or [])[:8]:
+            mime = str(item.get("contentType") or "")
+            had_voice = had_voice or mime.startswith("audio/") or bool(item.get("voiceNote"))
+            att_id = str(item.get("id") or "")
+            name = str(item.get("filename") or att_id or "attachment")[:120]
+            try:
+                path = (root / att_id).resolve()
+                if not att_id or path.parent != root or not path.is_file():
+                    raise ValueError("attachment file not found")
+                if path.stat().st_size > MAX_ATTACHMENT_BYTES:
+                    raise ValueError("file too large")
+                atts.append(make_attachment(name, path.read_bytes(), mime))
+            except Exception as exc:  # noqa: BLE001
+                notes.append(f"[attachment '{name}' skipped: {str(exc)[:80]}]")
+        return atts, notes, had_voice
+
+    def _handle_envelope(self, env: dict[str, Any]) -> None:
+        sender = str(env.get("source") or "")
+        data_message = env.get("dataMessage") or {}
+        msg = str(data_message.get("message") or "").strip()
+        if not sender or (not msg and not data_message.get("attachments")):
+            return
+        trusted = self.is_sender_trusted(sender)
+        atts: list[dict[str, Any]] = []
+        had_voice = False
+        if data_message.get("attachments"):
+            if trusted:
+                atts, notes, had_voice = self._collect_attachments(data_message)
+                if notes:
+                    msg = (msg + "\n" + "\n".join(notes)).strip()
+            elif not msg:
+                msg = "[attachment received]"
+        reply = self.dispatch_message(sender, msg, attachments=atts or None)
+        self.send_message(sender, reply)
+        if trusted:
+            audio = self.voice_reply_audio(reply, had_voice)
+            if audio is not None:
+                try:
+                    self.send_voice_message(sender, audio)
+                except Exception as exc:  # noqa: BLE001
+                    self._detail = f"voice reply failed: {str(exc)[:60]}"
+
     def _poll_loop(self) -> None:
         account = str(self.config.get("account", "")).strip()
         while not self._stop_event.is_set():
@@ -203,12 +280,7 @@ class SignalGateway(BaseGateway):
                     if not ln.strip():
                         continue
                     ev = json.loads(ln)
-                    env = ev.get("envelope") or {}
-                    sender = str(env.get("source") or "")
-                    msg = str((env.get("dataMessage") or {}).get("message") or "").strip()
-                    if sender and msg:
-                        reply = self.dispatch_message(sender, msg)
-                        self.send_message(sender, reply)
+                    self._handle_envelope(ev.get("envelope") or {})
             except Exception:
                 pass
             self._stop_event.wait(2.0)

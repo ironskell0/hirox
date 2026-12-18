@@ -43,3 +43,58 @@ def synthesize(config: dict[str, Any], text: str, timeout: int = 60) -> bytes:
     )
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         return resp.read()
+
+
+OGG_SAMPLE_RATE = 48000
+DISCORD_WAVEFORM_POINTS = 256
+
+
+def ogg_duration_seconds(audio: bytes) -> float:
+    """Duration of an Ogg Opus stream from the last page's granule position (48 kHz)."""
+    idx = audio.rfind(b"OggS")
+    if idx < 0 or len(audio) < idx + 14:
+        return 1.0
+    granule = int.from_bytes(audio[idx + 6 : idx + 14], "little", signed=True)
+    return max(0.1, granule / OGG_SAMPLE_RATE) if granule > 0 else 1.0
+
+
+def waveform_b64(audio: bytes, points: int = DISCORD_WAVEFORM_POINTS) -> str:
+    """Rough 0-255 amplitude preview for voice-message UIs (derived from compressed byte spread)."""
+    import base64
+
+    if not audio:
+        return base64.b64encode(bytes(points)).decode("ascii")
+    size = max(1, len(audio) // points)
+    values = []
+    for i in range(points):
+        chunk = audio[i * size : (i + 1) * size] or b"\x00"
+        values.append(min(255, (max(chunk) - min(chunk))))
+    return base64.b64encode(bytes(values)).decode("ascii")
+
+
+def encode_multipart(
+    fields: dict[str, str], files: list[tuple[str, str, str, bytes]]
+) -> tuple[bytes, str]:
+    """Build a multipart/form-data body. files: (field, filename, mime, data). Returns (body, content_type)."""
+    import uuid
+
+    boundary = uuid.uuid4().hex
+    parts: list[bytes] = []
+    for key, value in fields.items():
+        parts.append(f"--{boundary}\r\nContent-Disposition: form-data; name=\"{key}\"\r\n\r\n{value}\r\n".encode())
+    for field_name, filename, mime, data in files:
+        parts.append(
+            (
+                f"--{boundary}\r\nContent-Disposition: form-data; name=\"{field_name}\"; filename=\"{filename}\"\r\n"
+                f"Content-Type: {mime}\r\n\r\n"
+            ).encode()
+        )
+        parts.append(data)
+        parts.append(b"\r\n")
+    parts.append(f"--{boundary}--\r\n".encode())
+    return b"".join(parts), f"multipart/form-data; boundary={boundary}"
+
+
+def is_audio_attachment(att: dict[str, Any]) -> bool:
+    mime = str(att.get("mime", ""))
+    return mime.startswith("audio/") or mime in ("application/ogg", "video/ogg")

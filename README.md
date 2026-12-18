@@ -55,7 +55,7 @@ Most AI agent frameworks lock you into a single provider SDK or a single chat in
 - **MCP Client**: Connect any stdio [Model Context Protocol](https://modelcontextprotocol.io) server; its tools appear to the agent as `mcp__<server>__<tool>`.
 - **Long-Term Recall**: SQLite FTS5 index over past conversations, searchable by the agent (`memory_search`), `/recall` and `hirox recall`.
 - **Sub-Agents**: `spawn_subagent` delegates self-contained tasks to a fresh-context agent, keeping the main context small.
-- **Images, Documents & Voice**: Telegram/webhook/TUI attachments are passed to vision models; text/PDF files are extracted and voice notes transcribed.
+- **Images, Documents & Voice**: Telegram/Discord/Matrix/Signal/webhook/TUI attachments are passed to vision models; text/PDF files are extracted and voice notes transcribed.
 - **Usage & Budgets**: Per-day, per-model token and cost tracking (`hirox usage`) with daily token/cost limits that warn and then stop the agent.
 - **Per-Sender Roles & Sessions**: Each gateway sender gets their own persistent conversation and can be assigned `read_only`, `ask` or `full_access`.
 
@@ -67,7 +67,7 @@ Most AI agent frameworks lock you into a single provider SDK or a single chat in
 # Try these (provider:model) in order when the active provider errors or hits its quota
 hirox config set agent.fallback_providers "groq:llama-3.3-70b-versatile,openrouter:openai/gpt-4o-mini"
 
-# Telegram voice replies (needs a provider with an OpenAI-compatible /audio/speech endpoint)
+# Voice replies on Telegram, Discord, Matrix, Signal and webhook (needs a provider with an OpenAI-compatible /audio/speech endpoint)
 hirox config set agent.tts_model tts-1
 hirox config set agent.tts_mode voice      # voice = answer voice with voice, always, off
 
@@ -249,6 +249,8 @@ The agent can also create them itself via `schedule_task` ("every morning at 9 s
 
 - **TUI**: `/attach ./diagram.png`, then type your question.
 - **Telegram**: send a photo, document or voice note (paired senders only; 10 MB per file).
+- **Discord / Matrix / Signal**: voice messages and files are accepted from paired senders; voice replies arrive as native voice messages (Discord voice message, Matrix `m.audio` voice, Signal attachment). Signal reads files signal-cli saved (override with `attachments_dir`).
+- **Webhook**: when the request has an audio attachment (or `tts_mode` is `always`), the JSON response also has `voice_reply: {name, mime, data_base64}`.
 - **Webhook**: `{"message": "...", "attachments": [{"name": "a.png", "mime": "image/png", "data_base64": "..."}]}` (raise `max_body_bytes` on the webhook gateway for large files).
 - Voice notes are transcribed when `agent.transcription_model` is set (e.g. `whisper-1`); PDFs need `pdftotext`.
 

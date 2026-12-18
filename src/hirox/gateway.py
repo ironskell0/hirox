@@ -31,6 +31,9 @@ from hirox.security import (
 MAX_WEBHOOK_BODY_BYTES = 1_048_576  # 1 MiB (raise per gateway with max_body_bytes for attachments)
 MAX_WEBHOOK_ATTACHMENT_BODY_BYTES = 28 * 1024 * 1024
 
+DISCORD_VOICE_MESSAGE_FLAG = 1 << 13
+DISCORD_CDN_HOSTS = ("cdn.discordapp.com", "media.discordapp.net")
+
 MessageHandler = Callable[..., str]  # (gateway, sender, text[, attachments=...]) -> reply
 
 
@@ -76,6 +79,32 @@ class BaseGateway(ABC):
             return True
         return str(sender) in {str(s) for s in allowed}
 
+    @property
+    def requires_pairing(self) -> bool:
+        return bool(self.config.get("require_pairing", self.gateway_type not in ("cli", "webhook")))
+
+    def is_sender_trusted(self, sender: str) -> bool:
+        """True when the sender may use media features (allowed and, if required, paired)."""
+        if not self.is_sender_allowed(sender):
+            return False
+        return not self.requires_pairing or is_sender_paired(self.name, sender)
+
+    def voice_reply_audio(self, reply: str, incoming_was_voice: bool) -> bytes | None:
+        """Synthesize the reply when TTS is configured and wanted; None otherwise or on failure."""
+        from hirox.config import load_config
+        from hirox.voice import synthesize, wants_voice_reply
+
+        if not reply or reply.startswith("Error:"):
+            return None
+        try:
+            config = load_config()
+            if not wants_voice_reply(config, incoming_was_voice):
+                return None
+            return synthesize(config, reply)
+        except Exception as exc:  # noqa: BLE001
+            self._detail = f"voice reply failed: {str(exc)[:60]}"
+            return None
+
     def dispatch_message(self, sender: str, text: str, attachments: list[dict[str, Any]] | None = None) -> str:
         if not self.is_sender_allowed(sender):
             log_security_event(
@@ -85,13 +114,7 @@ class BaseGateway(ABC):
                 severity="warn",
             )
             return f"Permission denied: sender '{sender}' is not authorized for gateway '{self.name}'."
-        requires_pairing = bool(
-            self.config.get(
-                "require_pairing",
-                self.gateway_type not in ("cli", "webhook"),
-            )
-        )
-        if requires_pairing and not is_sender_paired(self.name, sender):
+        if self.requires_pairing and not is_sender_paired(self.name, sender):
             if has_pending_challenge(self.name, sender):
                 _ok, msg = verify_pairing_response(self.name, sender, text)
                 return msg
@@ -285,7 +308,17 @@ class WebhookGateway(BaseGateway):
                         return
                     gw.requests_handled += 1
                     reply = gw.dispatch_message(sender, text, attachments=atts or None)
-                    self._send_json(200, {"reply": reply, "gateway": gw.name})
+                    payload: dict[str, Any] = {"reply": reply, "gateway": gw.name}
+                    from hirox.voice import is_audio_attachment
+
+                    audio = gw.voice_reply_audio(reply, any(is_audio_attachment(a) for a in atts))
+                    if audio is not None:
+                        payload["voice_reply"] = {
+                            "name": "voice-message.ogg",
+                            "mime": "audio/ogg",
+                            "data_base64": base64.b64encode(audio).decode("ascii"),
+                        }
+                    self._send_json(200, payload)
                     return
 
                 self._send_json(404, {"error": "unknown endpoint"})
@@ -417,22 +450,13 @@ class TelegramGateway(BaseGateway):
             self._send_chunked(token, chat_id, msg[4000:])
 
     def _send_voice(self, token: str, chat_id: Any, audio: bytes) -> None:
-        boundary = uuid.uuid4().hex
-        body = b"".join(
-            [
-                f"--{boundary}\r\nContent-Disposition: form-data; name=\"chat_id\"\r\n\r\n{chat_id}\r\n".encode(),
-                (
-                    f"--{boundary}\r\nContent-Disposition: form-data; name=\"voice\"; filename=\"reply.ogg\"\r\n"
-                    "Content-Type: audio/ogg\r\n\r\n"
-                ).encode(),
-                audio,
-                f"\r\n--{boundary}--\r\n".encode(),
-            ]
-        )
+        from hirox.voice import encode_multipart
+
+        body, ctype = encode_multipart({"chat_id": str(chat_id)}, [("voice", "reply.ogg", "audio/ogg", audio)])
         req = urllib.request.Request(
             f"https://api.telegram.org/bot{token}/sendVoice",
             data=body,
-            headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+            headers={"Content-Type": ctype},
             method="POST",
         )
         with urllib.request.urlopen(req, timeout=60) as resp:
@@ -440,13 +464,11 @@ class TelegramGateway(BaseGateway):
 
     def _maybe_send_voice(self, token: str, chat_id: Any, reply: str, incoming_was_voice: bool) -> None:
         """Also send the reply as audio when TTS is configured; the text reply is already sent."""
-        from hirox.config import load_config
-        from hirox.voice import synthesize, wants_voice_reply
-
+        audio = self.voice_reply_audio(reply, incoming_was_voice)
+        if audio is None:
+            return
         try:
-            config = load_config()
-            if wants_voice_reply(config, incoming_was_voice):
-                self._send_voice(token, chat_id, synthesize(config, reply))
+            self._send_voice(token, chat_id, audio)
         except Exception as exc:  # noqa: BLE001
             self._detail = f"voice reply failed: {str(exc)[:60]}"
 
@@ -689,6 +711,73 @@ class DiscordGateway(BaseGateway):
             raise RuntimeError("Could not open Discord DM channel.")
         return self.send_message(ch_id, content)
 
+    def send_voice_message(self, channel_id: str, audio: bytes) -> dict[str, Any]:
+        """Send Ogg Opus audio as a native Discord voice message (flag IS_VOICE_MESSAGE)."""
+        from hirox.voice import encode_multipart, ogg_duration_seconds, waveform_b64
+
+        token = self.resolve_token()
+        if not token:
+            raise RuntimeError("Discord bot token missing.")
+        payload = {
+            "flags": DISCORD_VOICE_MESSAGE_FLAG,
+            "attachments": [
+                {
+                    "id": "0",
+                    "filename": "voice-message.ogg",
+                    "duration_secs": round(ogg_duration_seconds(audio), 2),
+                    "waveform": waveform_b64(audio),
+                }
+            ],
+        }
+        body, ctype = encode_multipart(
+            {"payload_json": json.dumps(payload)}, [("files[0]", "voice-message.ogg", "audio/ogg", audio)]
+        )
+        req = urllib.request.Request(
+            f"https://discord.com/api/v10/channels/{channel_id}/messages",
+            data=body,
+            headers={
+                "Authorization": f"Bot {token}",
+                "User-Agent": "HiroxBot (https://github.com/hirox, 1.0)",
+                "Content-Type": ctype,
+            },
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            raw = resp.read().decode("utf-8")
+            return json.loads(raw) if raw.strip() else {}
+
+    def _collect_attachments(self, data: dict[str, Any]) -> tuple[list[dict[str, Any]], list[str]]:
+        """Download Discord CDN attachments (size-limited, CDN hosts only)."""
+        from hirox.attachments import MAX_ATTACHMENT_BYTES, make_attachment
+
+        atts: list[dict[str, Any]] = []
+        notes: list[str] = []
+        for item in (data.get("attachments") or [])[:8]:
+            name = str(item.get("filename") or "attachment")[:120]
+            url = str(item.get("url") or "")
+            try:
+                host = urllib.parse.urlparse(url).hostname or ""
+                if not url.startswith("https://") or host not in DISCORD_CDN_HOSTS:
+                    raise ValueError("untrusted attachment host")
+                if int(item.get("size") or 0) > MAX_ATTACHMENT_BYTES:
+                    raise ValueError("file too large")
+                req = urllib.request.Request(url, headers={"User-Agent": "HiroxBot (https://github.com/hirox, 1.0)"})
+                with urllib.request.urlopen(req, timeout=60) as resp:
+                    blob = resp.read(MAX_ATTACHMENT_BYTES + 1)
+                atts.append(make_attachment(name, blob, str(item.get("content_type") or "")))
+            except Exception as exc:  # noqa: BLE001
+                notes.append(f"[attachment '{name}' skipped: {str(exc)[:80]}]")
+        return atts, notes
+
+    def _maybe_send_voice(self, channel_id: str, reply: str, incoming_was_voice: bool) -> None:
+        audio = self.voice_reply_audio(reply, incoming_was_voice)
+        if audio is None:
+            return
+        try:
+            self.send_voice_message(channel_id, audio)
+        except Exception as exc:  # noqa: BLE001
+            self._detail = f"voice reply failed: {str(exc)[:60]}"
+
     def send_streaming_reply(self, channel_id: str, reply: str) -> None:
         """Send an initial message and progressively edit it to stream the reply."""
         msg = reply or "(empty response)"
@@ -767,12 +856,18 @@ class DiscordGateway(BaseGateway):
                         content = str(d.get("content") or "").strip()
                         channel_id = str(d.get("channel_id") or "")
                         sender_id = str(author.get("id") or "")
-                        if not content or not channel_id:
+                        has_media = bool(d.get("attachments"))
+                        if (not content and not has_media) or not channel_id:
                             continue
                         if self._bot_id:
                             content = content.replace(f"<@{self._bot_id}>", "").replace(f"<@!{self._bot_id}>", "").strip()
-                        if not content:
+                        if not content and not has_media:
                             continue
+                        incoming_was_voice = bool(int(d.get("flags") or 0) & DISCORD_VOICE_MESSAGE_FLAG) or any(
+                            str(a.get("content_type") or "").startswith("audio/") for a in d.get("attachments") or []
+                        )
+                        sender_key = sender_id or channel_id
+                        trusted = self.is_sender_trusted(sender_key)
                         typing_stop = threading.Event()
 
                         def _typing_loop(ch: str = channel_id, stop_ev: threading.Event = typing_stop) -> None:
@@ -785,10 +880,17 @@ class DiscordGateway(BaseGateway):
 
                         threading.Thread(target=_typing_loop, daemon=True).start()
                         try:
-                            reply = self.dispatch_message(sender_id or channel_id, content)
+                            atts: list[dict[str, Any]] = []
+                            if has_media and trusted:
+                                atts, notes = self._collect_attachments(d)
+                                if notes:
+                                    content = (content + "\n" + "\n".join(notes)).strip()
+                            reply = self.dispatch_message(sender_key, content, attachments=atts or None)
                         finally:
                             typing_stop.set()
                         self.send_streaming_reply(channel_id, reply)
+                        if trusted:
+                            self._maybe_send_voice(channel_id, reply, incoming_was_voice)
             except Exception as exc:
                 self._detail = f"reconnecting ({str(exc)[:45]})"
             finally:
@@ -914,6 +1016,105 @@ class MatrixGateway(BaseGateway):
         super().__init__(name=name, config=config, message_handler=message_handler)
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
+        self._user_id = ""
+
+    def _request(self, url: str, token: str, data: bytes | None = None, method: str = "GET",
+                 content_type: str = "application/json", timeout: int = 25) -> bytes:
+        headers = {"Authorization": f"Bearer {token}"}
+        if data is not None:
+            headers["Content-Type"] = content_type
+        req = urllib.request.Request(url, data=data, headers=headers, method=method)
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return resp.read()
+
+    def _download_media(self, base: str, token: str, mxc: str, max_bytes: int) -> bytes:
+        if not mxc.startswith("mxc://"):
+            raise ValueError("invalid media url")
+        server, _, media_id = mxc[len("mxc://") :].partition("/")
+        if not server or not media_id or "/" in media_id:
+            raise ValueError("invalid media url")
+        url = (
+            f"{base}/_matrix/client/v1/media/download/"
+            f"{urllib.parse.quote(server, safe='')}/{urllib.parse.quote(media_id, safe='')}"
+        )
+        headers = {"Authorization": f"Bearer {token}"}
+        with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=60) as resp:
+            data = resp.read(max_bytes + 1)
+        if len(data) > max_bytes:
+            raise ValueError("file too large")
+        return data
+
+    def _send_event(self, base: str, token: str, room_id: str, content: dict[str, Any]) -> None:
+        txn = uuid.uuid4().hex
+        url = f"{base}/_matrix/client/v3/rooms/{urllib.parse.quote(room_id)}/send/m.room.message/{txn}"
+        self._request(url, token, json.dumps(content).encode("utf-8"), method="PUT", timeout=15)
+
+    def send_voice_message(self, base: str, token: str, room_id: str, audio: bytes) -> None:
+        """Upload Ogg Opus audio and post it as an m.audio voice message (MSC3245)."""
+        from hirox.voice import ogg_duration_seconds
+
+        raw = self._request(
+            f"{base}/_matrix/media/v3/upload?filename=voice-message.ogg",
+            token,
+            audio,
+            method="POST",
+            content_type="audio/ogg",
+            timeout=60,
+        )
+        uri = str(json.loads(raw.decode("utf-8")).get("content_uri") or "")
+        if not uri:
+            raise RuntimeError("Matrix upload returned no content_uri")
+        duration_ms = int(ogg_duration_seconds(audio) * 1000)
+        self._send_event(
+            base,
+            token,
+            room_id,
+            {
+                "msgtype": "m.audio",
+                "body": "voice-message.ogg",
+                "url": uri,
+                "info": {"mimetype": "audio/ogg", "size": len(audio), "duration": duration_ms},
+                "org.matrix.msc1767.audio": {"duration": duration_ms},
+                "org.matrix.msc3245.voice": {},
+            },
+        )
+
+    def _handle_event(self, base: str, token: str, room_id: str, ev: dict[str, Any]) -> None:
+        from hirox.attachments import MAX_ATTACHMENT_BYTES, make_attachment
+
+        content = ev.get("content") or {}
+        sender = str(ev.get("sender") or "matrix-user")
+        if self._user_id and sender == self._user_id:
+            return
+        msgtype = str(content.get("msgtype") or "")
+        is_voice = msgtype == "m.audio"
+        body = "" if is_voice else str(content.get("body") or "").strip()
+        trusted = self.is_sender_trusted(sender)
+        atts: list[dict[str, Any]] = []
+        if is_voice:
+            if not trusted:
+                body = "[voice message received]"
+            else:
+                info = content.get("info") or {}
+                name = str(content.get("body") or "voice.ogg")[:120]
+                try:
+                    if int(info.get("size") or 0) > MAX_ATTACHMENT_BYTES:
+                        raise ValueError("file too large")
+                    blob = self._download_media(base, token, str(content.get("url") or ""), MAX_ATTACHMENT_BYTES)
+                    atts.append(make_attachment(name, blob, str(info.get("mimetype") or "audio/ogg")))
+                except Exception as exc:  # noqa: BLE001
+                    body = f"[attachment '{name}' skipped: {str(exc)[:80]}]"
+        if not body and not atts:
+            return
+        reply = self.dispatch_message(sender, body, attachments=atts or None)
+        self._send_event(base, token, room_id, {"msgtype": "m.text", "body": reply[:4000]})
+        if trusted:
+            audio = self.voice_reply_audio(reply, is_voice)
+            if audio is not None:
+                try:
+                    self.send_voice_message(base, token, room_id, audio)
+                except Exception as exc:  # noqa: BLE001
+                    self._detail = f"voice reply failed: {str(exc)[:60]}"
 
     def _sync_loop(self, homeserver: str, token: str) -> None:
         since = ""
@@ -921,36 +1122,16 @@ class MatrixGateway(BaseGateway):
         while not self._stop_event.is_set():
             try:
                 qs = "?timeout=15000" + (f"&since={urllib.parse.quote(since)}" if since else "")
-                req = urllib.request.Request(
-                    f"{base}/_matrix/client/v3/sync{qs}",
-                    headers={"Authorization": f"Bearer {token}"},
-                )
-                with urllib.request.urlopen(req, timeout=25) as resp:
-                    data = json.loads(resp.read().decode("utf-8"))
+                data = json.loads(self._request(f"{base}/_matrix/client/v3/sync{qs}", token).decode("utf-8"))
+                first_sync = not since
                 since = str(data.get("next_batch", since))
+                if first_sync:
+                    continue  # skip backlog from before the gateway started
                 rooms = (data.get("rooms") or {}).get("join") or {}
                 for room_id, room_data in rooms.items():
                     for ev in (room_data.get("timeline") or {}).get("events", []):
                         if ev.get("type") == "m.room.message":
-                            body = str((ev.get("content") or {}).get("body") or "").strip()
-                            sender = str(ev.get("sender") or "matrix-user")
-                            if body:
-                                reply = self.dispatch_message(sender, body)
-                                txn = str(int(time.time() * 1000))
-                                send_url = (
-                                    f"{base}/_matrix/client/v3/rooms/"
-                                    f"{urllib.parse.quote(room_id)}/send/m.room.message/{txn}"
-                                )
-                                sreq = urllib.request.Request(
-                                    send_url,
-                                    data=json.dumps({"msgtype": "m.text", "body": reply[:4000]}).encode("utf-8"),
-                                    headers={
-                                        "Content-Type": "application/json",
-                                        "Authorization": f"Bearer {token}",
-                                    },
-                                    method="PUT",
-                                )
-                                urllib.request.urlopen(sreq, timeout=15).close()
+                            self._handle_event(base, token, room_id, ev)
             except Exception:
                 time.sleep(2.0)
 
@@ -963,6 +1144,11 @@ class MatrixGateway(BaseGateway):
             self._detail = f"missing token ({self.config.get('token_env', 'MATRIX_ACCESS_TOKEN')})"
             return
         homeserver = str(self.config.get("homeserver", "https://matrix.org"))
+        try:
+            who = self._request(f"{homeserver.rstrip('/')}/_matrix/client/v3/account/whoami", token, timeout=15)
+            self._user_id = str(json.loads(who.decode("utf-8")).get("user_id") or "")
+        except Exception:  # noqa: BLE001
+            self._user_id = ""
         self._stop_event.clear()
         self._thread = threading.Thread(target=self._sync_loop, args=(homeserver, token), daemon=True)
         self._thread.start()
